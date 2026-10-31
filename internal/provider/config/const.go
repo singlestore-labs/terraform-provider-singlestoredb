@@ -72,6 +72,13 @@ const (
 	WorkspaceResourceDeprecationMarkdown = "**Deprecated:** use `singlestoredb_cluster` instead. Removed in v1.0.0, the first release on or after August 20, 2027. To move an existing deployment without recreating it, see the [migration guide](" + MigratingGuideURL + ")."
 	// WorkspaceDataSourceDeprecationMarkdown is the documentation form of WorkspaceDataSourceDeprecationMessage.
 	WorkspaceDataSourceDeprecationMarkdown = "**Deprecated:** use `singlestoredb_cluster` or `singlestoredb_clusters` instead. Removed in v1.0.0, the first release on or after August 20, 2027. See the [migration guide](" + MigratingGuideURL + ")."
+	// PrivateConnectionResourceDeprecationMessage is shown when singlestoredb_private_connection is used.
+	// v1.0.0, the first release on or after April 30, 2027, removes the resource.
+	PrivateConnectionResourceDeprecationMessage = "Use the singlestoredb_private_connection_v2 resource instead. This resource calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027."
+	// PrivateConnectionDataSourceDeprecationMessage is shown when the singlestoredb_private_connection data source is used.
+	PrivateConnectionDataSourceDeprecationMessage = "Use the singlestoredb_private_connection_v2 data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027."
+	// PrivateConnectionsDataSourceDeprecationMessage is shown when singlestoredb_private_connections is used.
+	PrivateConnectionsDataSourceDeprecationMessage = "Use the singlestoredb_private_connections_v2 data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027."
 	// WorkspaceGroupConsistencyThreshold is the count of polling iterations where the state should equal the desired state.
 	WorkspaceGroupConsistencyThreshold = 5
 	// WorkspaceConsistencyThreshold is the count of polling iterations where the state should equal the desired state.

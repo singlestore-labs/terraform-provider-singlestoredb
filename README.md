@@ -142,6 +142,12 @@ See the [resource documentation](docs/resources/mtls_ca_bundle.md) for an end-to
 
 Move an existing deployment onto `singlestoredb_cluster` without creating a new one. The cluster `id` is the workspace id. The state steps, attribute mapping, password handling, and resources that reference a workspace are in [Migrating from workspace resources](MIGRATING.md).
 
+## Private connections
+
+`singlestoredb_private_connection_v2` manages a private connection on a cluster through the v2 Management API. Set `cluster_id` to the cluster. `allow_list` and `supported_cross_regions` can be updated. Changing the cluster, type, service name, Kai endpoint, or ports replaces the connection.
+
+`singlestoredb_private_connection` still manages a workspace-group connection through the v1 API. It is deprecated and is removed in v1.0.0, the first release on or after April 30, 2027.
+
 ## Documentation
 
 For more detailed information about `terraform-provider-singlestoredb`, including advanced usage and configuration options, check out our [official documentation](./docs/index.md).

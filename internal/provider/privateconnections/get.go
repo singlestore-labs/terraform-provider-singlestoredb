@@ -37,7 +37,8 @@ func (d *privateConnectionDataSourceGet) Metadata(_ context.Context, req datasou
 // Schema defines the schema for the data source.
 func (d *privateConnectionDataSourceGet) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Retrieve a specific private connection using its ID with this data source.",
+		DeprecationMessage:  config.PrivateConnectionDataSourceDeprecationMessage,
+		MarkdownDescription: "Deprecated. Use the `singlestoredb_private_connection_v2` data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027. Retrieve a specific private connection using its ID with this data source.",
 		Attributes:          newPrivateConnectionDataSourceSchemaAttributes(),
 	}
 }
@@ -62,7 +63,7 @@ func (d *privateConnectionDataSourceGet) Read(ctx context.Context, req datasourc
 		return
 	}
 
-	privateConnection, err := d.GetV1PrivateConnectionsConnectionIDWithResponse(ctx, id, &management.GetV1PrivateConnectionsConnectionIDParams{})
+	privateConnection, err := d.GetV2PrivateConnectionsConnectionIDWithResponse(ctx, id, &management.GetV2PrivateConnectionsConnectionIDParams{})
 	if serr := util.StatusOK(privateConnection, err); serr != nil {
 		resp.Diagnostics.AddError(
 			serr.Summary,
@@ -72,12 +73,8 @@ func (d *privateConnectionDataSourceGet) Read(ctx context.Context, req datasourc
 		return
 	}
 
-	result, terr := toPrivateConnectionModel(*privateConnection.JSON200)
-	if terr != nil {
-		resp.Diagnostics.AddError(terr.Summary, terr.Detail)
-
-		return
-	}
+	result := toPrivateConnectionModel(*privateConnection.JSON200)
+	restoreWorkspaceGroupID(ctx, d.ClientWithResponsesInterface, &result)
 
 	diags = resp.State.Set(ctx, &result)
 	resp.Diagnostics.Append(diags...)
@@ -153,11 +150,15 @@ func newPrivateConnectionDataSourceSchemaAttributes() map[string]schema.Attribut
 		},
 		"workspace_group_id": schema.StringAttribute{
 			Computed:            true,
-			MarkdownDescription: "The ID of the workspace group containing the private connection.",
+			MarkdownDescription: "Deprecated temporary alias. The workspace group ID for a workspace-backed connection, looked up from the cluster. Empty when the cluster is not a workspace. Removed with the workspace resources in v0.3.0, the first release on or after April 30, 2027.",
 		},
 		"workspace_id": schema.StringAttribute{
 			Computed:            true,
-			MarkdownDescription: "The ID of the workspace to connect with.",
+			MarkdownDescription: "Deprecated temporary alias for cluster_id. Removed with the workspace resources in v0.3.0, the first release on or after April 30, 2027.",
+		},
+		"cluster_id": schema.StringAttribute{
+			Computed:            true,
+			MarkdownDescription: "The ID of the cluster connected with this private connection.",
 		},
 	}
 }

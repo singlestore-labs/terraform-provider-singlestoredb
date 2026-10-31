@@ -2,6 +2,10 @@
 
 ## v0.2.1 - 2026-12-21
 
+### Deprecated
+
+- `singlestoredb_private_connection` and its data sources are deprecated and are removed in v1.0.0, the first release on or after April 30, 2027. Use `singlestoredb_private_connection_v2` and `singlestoredb_private_connections_v2`, which call the v2 private connections API.
+
 ### Added
 
 - `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID (#160).
@@ -9,6 +13,11 @@
 - `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
 - `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it (#163).
 - `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region (#170).
+- `singlestoredb_private_connection_v2` resource and the `singlestoredb_private_connection_v2` and `singlestoredb_private_connections_v2` data sources. A private connection targets a cluster through the v2 Management API. `cluster_id`, `type`, `service_name`, `kai_endpoint_id`, and the ports replace the connection. `allow_list` and `supported_cross_regions` can be updated.
+
+### Changed
+
+- `singlestoredb_private_connection` targets a cluster. When only the deprecated `workspace_group_id` is set, the group must contain exactly one active workspace, which is used as the cluster; otherwise create fails and asks for `cluster_id`. Previously, a `workspace_group_id`-only configuration created a workspace group level connection.
 
 ### Fixed
 
