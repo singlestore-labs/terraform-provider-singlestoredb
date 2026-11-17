@@ -6,6 +6,10 @@
 
 - `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID.
 
+### Fixed
+
+- `singlestoredb_cluster` and `singlestoredb_workspace_group` reject `10.0.0.0/8` in `firewall_ranges` at plan time. SingleStore reserves that range for internal traffic and leaves it out of the reported firewall ranges, so create and update waited until they timed out, and refresh reported a different allowlist. Use `10.0.0.0/9` and `10.128.0.0/9`, which cover the same addresses.
+
 ### Dependencies
 
 - Bump `github.com/singlestore-labs/singlestore-go/management` from 1.2.178-dev to 1.2.183-dev.

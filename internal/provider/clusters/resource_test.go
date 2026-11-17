@@ -1096,3 +1096,28 @@ func integrationExpiresAtIsSoon(value string) error {
 
 	return nil
 }
+
+// TestClusterRejectsUnreportedFirewallRange fails at plan time instead of
+// waiting for a range the Management API never reports back.
+func TestClusterRejectsUnreportedFirewallRange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Failf(t, "unexpected request", "%s %s", r.Method, r.URL.Path)
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: testutil.UpdatableConfig(examples.ClustersResource).
+					WithClusterResource("this")("firewall_ranges", cty.ListVal([]cty.Value{
+					cty.StringVal("10.0.0.0/8"),
+				})).
+					String(),
+				ExpectError: regexp.MustCompile(`Unsupported firewall range`),
+			},
+		},
+	})
+}

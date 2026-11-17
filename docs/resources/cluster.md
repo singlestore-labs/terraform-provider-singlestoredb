@@ -52,7 +52,7 @@ output "admin_password" {
 ### Required
 
 - `cloud_provider` (String) The cloud provider of the cluster. Possible values are 'AWS', 'GCP', and 'Azure'. POST /v2/clusters requires this together with region_name. It cannot be changed after the cluster is created.
-- `firewall_ranges` (List of String) List of allowed CIDR ranges. An empty list blocks all inbound requests. For unrestricted traffic, use ["0.0.0.0/0"]. Note that updates to firewall ranges may take a brief moment to become effective.
+- `firewall_ranges` (List of String) List of allowed CIDR ranges. An empty list blocks all inbound requests. For unrestricted traffic, use ["0.0.0.0/0"]. `10.0.0.0/8` is rejected because SingleStore reserves it for internal traffic and does not report it back; use `10.0.0.0/9` and `10.128.0.0/9` instead. Note that updates to firewall ranges may take a brief moment to become effective.
 - `name` (String) Name of the cluster. Must be between 1 and 32 characters.
 - `region_name` (String) The region code name of the cluster, for example us-east-1. POST /v2/clusters requires this together with cloud_provider. It cannot be changed after the cluster is created.
 - `size` (String) The size of the cluster, specified in workspace size notation (S-00, S-0, S-1, S-2).

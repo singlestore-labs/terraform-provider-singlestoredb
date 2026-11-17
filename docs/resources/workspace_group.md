@@ -35,7 +35,7 @@ resource "singlestoredb_workspace_group" "this" {
 
 ### Required
 
-- `firewall_ranges` (List of String) List of allowed CIDR ranges. An empty list blocks all inbound requests. For unrestricted traffic, use ["0.0.0.0/0"]. Note that updates to firewall ranges may take a brief moment to become effective.
+- `firewall_ranges` (List of String) List of allowed CIDR ranges. An empty list blocks all inbound requests. For unrestricted traffic, use ["0.0.0.0/0"]. `10.0.0.0/8` is rejected because SingleStore reserves it for internal traffic and does not report it back; use `10.0.0.0/9` and `10.128.0.0/9` instead. Note that updates to firewall ranges may take a brief moment to become effective.
 - `name` (String) Name of the workspace group.
 
 ### Optional
