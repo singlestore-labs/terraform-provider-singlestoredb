@@ -37,3 +37,8 @@ issues:
       linters:
         - godox
       text: "TODO: (make update_window Optional|allow expires_at|reached once|send autoScale on create|fail fast when)"
+    # Kept until singlestoredb_sql_execute can connect as users that require a client certificate.
+    - path: internal/provider/sql/client.go
+      linters:
+        - godox
+      text: "TODO: accept a client certificate"
