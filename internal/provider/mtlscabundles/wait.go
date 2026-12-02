@@ -15,12 +15,11 @@ import (
 var (
 	pollInterval = 5 * time.Second
 	// uploadSettle bounds how long an upload can still land after POST returns.
-	// Probed uploads took 15-40 seconds; the margin keeps a slow upload from
-	// being given up, recorded as PENDING, and replaced on the next apply. The
-	// API reports no in-progress state: GET returns 404 until the upload lands,
-	// a second POST during that time is accepted, and a DELETE during that
-	// time is a silent no-op.
-	uploadSettle = 5 * time.Minute
+	// Probed uploads took 15-40 seconds, and removals about 25 seconds. The API
+	// reports no in-progress state: GET returns 404 until the upload lands, a
+	// second POST during that time is accepted, and a DELETE during that time
+	// is a silent no-op. A confirmed POST is not bound by it (see noBundle).
+	uploadSettle = 2 * time.Minute
 	// clusterNotFoundGrace matches the cluster resource: a cluster that returns
 	// 404 for this long is treated as deleted.
 	clusterNotFoundGrace = time.Minute
@@ -142,10 +141,14 @@ func (o *observer) clusterGone(ctx context.Context) (bool, int) {
 		}
 
 		return now.Sub(o.clusterMissingSince) >= clusterNotFoundGrace, code
-	case code != http.StatusOK || resp.JSON200 == nil:
-		// 5xx, 429, or an unreadable body neither confirms nor refutes the
-		// deletion, so the not-found grace keeps running.
+	case code != http.StatusOK:
+		// 5xx or 429 neither confirms nor refutes the deletion, so the
+		// not-found grace keeps running.
 		return false, code
+	case resp.JSON200 == nil:
+		// An unreadable 200 (for example a proxy page) is reported like a
+		// failed request, so the caller keeps its last result.
+		return false, 0
 	}
 
 	o.clusterMissingSince = time.Time{}
@@ -212,8 +215,9 @@ type uploadTracker struct {
 	// posted is when POST returned.
 	posted time.Time
 	// uncertain is set when POST did not confirm the upload, for example a
-	// network error after the HTTP client's retries. It is reported if no
-	// bundle appears within uploadSettle.
+	// network error after the HTTP client's retries. The upload may never
+	// have reached the API, so a missing bundle is tolerated only until
+	// uploadSettle.
 	uncertain error
 	matches   int
 }
@@ -258,15 +262,14 @@ func (u *uploadTracker) noBundle(o observation, now time.Time) decision {
 		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id))
 	}
 
-	// Give up once the upload would have landed. Not final: it may still
-	// land, so Create records the resource as PENDING.
-	if o.status == http.StatusNotFound && now.Sub(u.posted) >= uploadSettle {
-		if u.uncertain != nil {
-			return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
-				u.id, u.uncertain, uploadSettle)}
-		}
-
-		return decision{outcome: failed, err: fmt.Errorf("the API accepted the upload for cluster %s, but no CA bundle appeared within %s", u.id, uploadSettle)}
+	// An unconfirmed POST gives up once its upload would have landed: it may
+	// never have reached the API. Not final: it may still land, so Create
+	// records the resource as PENDING. A confirmed POST waits for the full
+	// upload timeout, because giving up on a slow upload would replace it on
+	// the next apply and interrupt mTLS logins.
+	if o.status == http.StatusNotFound && u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
+		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s; last observed: %s",
+			u.id, u.uncertain, uploadSettle, o)}
 	}
 
 	// 404 while the upload is in progress; 5xx, 429, and transport errors
@@ -351,6 +354,11 @@ func (r *removalTracker) present(now time.Time) decision {
 	// bundle still in place long after the DELETE means it was lost, for
 	// example because the resent DELETE failed. Removals took about 25 seconds.
 	if r.goneCount > 0 || now.Sub(r.deleted) >= uploadSettle {
+		if r.goneCount > 0 {
+			// The in-flight upload has landed; once this DELETE removes it,
+			// nothing else can land, so its absence needs no settle window.
+			r.settle = 0
+		}
 		r.goneCount = 0
 		r.deleted = now
 
