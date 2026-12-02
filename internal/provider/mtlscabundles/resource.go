@@ -291,9 +291,17 @@ func refreshedModel(id management.ClusterID, prior mtlsCABundleResourceModel, bu
 		caBundle = prior.CABundle.ValueString()
 	}
 
+	// The validator accepts any spelling uuid.Parse does (uppercase, no
+	// dashes, URN). Keep the configured one: a canonical value would differ
+	// from config and force a replacement. Import has no prior value.
+	clusterID := prior.ClusterID
+	if priorID, err := uuid.Parse(clusterID.ValueString()); err != nil || priorID != id {
+		clusterID = types.StringValue(id.String())
+	}
+
 	return mtlsCABundleResourceModel{
 		ID:        types.StringValue(id.String()),
-		ClusterID: types.StringValue(id.String()),
+		ClusterID: clusterID,
 		CABundle:  types.StringValue(caBundle),
 		State:     types.StringValue(string(bundle.State)),
 	}

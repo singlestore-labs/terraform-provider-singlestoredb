@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 
@@ -253,6 +254,41 @@ func TestMTLSCABundleExistingBundle(t *testing.T) {
 
 	posts, _ := f.counts()
 	require.Zero(t, posts)
+}
+
+// TestMTLSCABundleClusterIDSpelling checks that Read keeps the configured
+// cluster_id spelling. The validator accepts any form uuid.Parse does; a
+// canonicalized value would differ from config and force a replacement on
+// every plan. The test framework fails a step whose post-apply plan is not
+// empty.
+func TestMTLSCABundleClusterIDSpelling(t *testing.T) {
+	_, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	for _, spelling := range []string{
+		strings.ToUpper(clusterID.String()),
+		strings.ReplaceAll(clusterID.String(), "-", ""),
+	} {
+		t.Run(spelling, func(t *testing.T) {
+			cfg := testutil.UpdatableConfig(bundleConfig(ca1)).
+				WithMTLSCABundleResource("this")("cluster_id", cty.StringVal(spelling)).
+				String()
+
+			unitTest(t, url,
+				resource.TestStep{
+					Config: cfg,
+					Check: resource.ComposeAggregateTestCheckFunc(
+						resource.TestCheckResourceAttr(resourceAddress, "cluster_id", spelling),
+						resource.TestCheckResourceAttr(resourceAddress, "id", clusterID.String()),
+					),
+				},
+				resource.TestStep{
+					RefreshState: true,
+					Check:        resource.TestCheckResourceAttr(resourceAddress, "cluster_id", spelling),
+				},
+			)
+		})
+	}
 }
 
 // TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
