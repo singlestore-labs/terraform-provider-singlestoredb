@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/singlestore-labs/singlestore-go/management"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/examples"
+	providerconfig "github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/config"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/testutil"
 	"github.com/stretchr/testify/require"
@@ -347,4 +349,47 @@ func TestMTLSCABundleUnconfirmedUpload(t *testing.T) {
 	posts, deletes := f.counts()
 	require.Equal(t, 2, posts, "the tainted resource is replaced")
 	require.GreaterOrEqual(t, deletes, 3, "the ignored DELETE is resent after the upload lands, plus destroy")
+}
+
+// TestMTLSCABundleResourceIntegration uploads, imports, replaces, and removes a
+// bundle on a new cluster.
+func TestMTLSCABundleResourceIntegration(t *testing.T) {
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-2")
+	// Go's %q escapes are valid HCL escapes, and PEM has no ${ or %{ sequences.
+	withBundle := func(caBundle string) string {
+		return examples.ClustersResource + fmt.Sprintf(`
+resource "singlestoredb_mtls_ca_bundle" "this" {
+  cluster_id = singlestoredb_cluster.this.id
+  ca_bundle  = %q
+}
+`, caBundle)
+	}
+
+	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
+		APIKey: os.Getenv(providerconfig.EnvTestAPIKey),
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: withBundle(ca1),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair(resourceAddress, "cluster_id", "singlestoredb_cluster.this", "id"),
+					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+					resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+				),
+			},
+			{
+				ResourceName:      resourceAddress,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				Config: withBundle(ca2),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
+					resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+				),
+			},
+		},
+	})
 }
