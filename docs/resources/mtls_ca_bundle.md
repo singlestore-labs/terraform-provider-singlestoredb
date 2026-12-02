@@ -167,7 +167,7 @@ mysql -u app -h "$(terraform output -raw endpoint)" -P 3306 --ssl-cert=client.pe
 
 ### Read-Only
 
-- `id` (String) The ID of the cluster: `cluster_id` in canonical UUID form.
+- `id` (String) The resource ID. The CA bundle has no ID of its own, so this is `cluster_id` in canonical UUID form. Use it to import the resource.
 - `state` (String) The state of the CA bundle: `UPLOADED` when it is in place, or `ERROR` when its removal failed and it is still in place. `PENDING` means Terraform could not confirm the upload; the resource is then replaced on the next apply.
 
 ## Import

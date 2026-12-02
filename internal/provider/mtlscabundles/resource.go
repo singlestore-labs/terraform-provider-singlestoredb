@@ -59,7 +59,7 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			config.IDAttribute: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "The ID of the cluster: `cluster_id` in canonical UUID form.",
+				MarkdownDescription: "The resource ID. The CA bundle has no ID of its own, so this is `cluster_id` in canonical UUID form. Use it to import the resource.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
