@@ -22,6 +22,10 @@ var (
 	// clusterNotFoundGrace matches the cluster resource: a cluster that returns
 	// 404 for this long is treated as deleted.
 	clusterNotFoundGrace = time.Minute
+	// clusterLookupInterval spaces out the cluster lookups behind 404s. A 404
+	// is the normal reading while an upload is in progress and after a
+	// removal, so looking the cluster up on every poll would double the calls.
+	clusterLookupInterval = 30 * time.Second
 )
 
 // observation is one poll of GET /v2/clusters/{clusterID}/caBundle.
@@ -73,6 +77,9 @@ type observer struct {
 	now    func() time.Time
 	// clusterMissingSince is when the cluster started returning 404.
 	clusterMissingSince time.Time
+	// lastLookup is when the cluster was last looked up, and lastGone its result.
+	lastLookup time.Time
+	lastGone   bool
 }
 
 func newObserver(c management.ClientWithResponsesInterface, id management.ClusterID) *observer {
@@ -90,12 +97,17 @@ func (o *observer) observe(ctx context.Context) observation {
 		return obs
 	}
 
-	gone, lookupStatus := o.clusterGone(ctx)
-	if lookupStatus == http.StatusUnauthorized || lookupStatus == http.StatusForbidden {
-		// Report the lookup's authorization failure so the wait stops.
-		return observation{status: lookupStatus}
+	if now := o.now(); o.lastLookup.IsZero() || now.Sub(o.lastLookup) >= clusterLookupInterval {
+		o.lastLookup = now
+
+		gone, lookupStatus := o.clusterGone(ctx)
+		if lookupStatus == http.StatusUnauthorized || lookupStatus == http.StatusForbidden {
+			// Report the lookup's authorization failure so the wait stops.
+			return observation{status: lookupStatus}
+		}
+		o.lastGone = gone
 	}
-	obs.clusterGone = gone
+	obs.clusterGone = o.lastGone
 
 	return obs
 }
@@ -186,8 +198,8 @@ type uploadTracker struct {
 	// posted is when POST returned.
 	posted time.Time
 	// uncertain is set when POST did not confirm the upload, for example a
-	// network error after the HTTP client's retries. The upload may still
-	// land, so a missing bundle is tolerated only until uploadSettle.
+	// network error after the HTTP client's retries. It only changes the
+	// error reported when no bundle appears within uploadSettle.
 	uncertain error
 	matches   int
 }
@@ -232,10 +244,15 @@ func (u *uploadTracker) noBundle(o observation, now time.Time) decision {
 		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id))
 	}
 
-	// Not final: the request may have reached the API after all.
-	if o.status == http.StatusNotFound && u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
-		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
-			u.id, u.uncertain, uploadSettle)}
+	// Uploads land well within uploadSettle. Not final: a late upload may
+	// still land, so Create records the resource as PENDING.
+	if o.status == http.StatusNotFound && now.Sub(u.posted) >= uploadSettle {
+		if u.uncertain != nil {
+			return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
+				u.id, u.uncertain, uploadSettle)}
+		}
+
+		return decision{outcome: failed, err: fmt.Errorf("the API accepted the upload for cluster %s, but no CA bundle appeared within %s", u.id, uploadSettle)}
 	}
 
 	// 404 while the upload is in progress; 5xx, 429, and transport errors

@@ -17,10 +17,10 @@ func setPollInterval(d time.Duration) func() {
 func ShortenWaits(t *testing.T) {
 	t.Helper()
 
-	prevPoll, prevSettle, prevGrace := pollInterval, uploadSettle, clusterNotFoundGrace
-	pollInterval, uploadSettle, clusterNotFoundGrace = time.Millisecond, 50*time.Millisecond, 50*time.Millisecond
+	prevPoll, prevSettle, prevGrace, prevLookup := pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval
+	pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval = time.Millisecond, 50*time.Millisecond, 50*time.Millisecond, 0
 	t.Cleanup(func() {
-		pollInterval, uploadSettle, clusterNotFoundGrace = prevPoll, prevSettle, prevGrace
+		pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval = prevPoll, prevSettle, prevGrace, prevLookup
 	})
 }
 

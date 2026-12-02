@@ -29,6 +29,7 @@ const statePending = string(management.CABundleStatePENDING)
 var (
 	_ resource.ResourceWithConfigure   = &mtlsCABundleResource{}
 	_ resource.ResourceWithImportState = &mtlsCABundleResource{}
+	_ resource.ResourceWithModifyPlan  = &mtlsCABundleResource{}
 )
 
 type mtlsCABundleResource struct {
@@ -59,7 +60,7 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 		Attributes: map[string]schema.Attribute{
 			config.IDAttribute: schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "The ID of the cluster. Equal to `cluster_id`.",
+				MarkdownDescription: "The ID of the cluster: `cluster_id` in canonical UUID form.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -68,6 +69,7 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 				Required:            true,
 				MarkdownDescription: "The ID of a cluster in the workspace group. The bundle applies to every cluster in that group.",
 				PlanModifiers: []planmodifier.String{
+					keepSameUUID(),
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators: []validator.String{util.NewUUIDValidator()},
@@ -76,8 +78,10 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 				Required: true,
 				MarkdownDescription: "The PEM-encoded CA certificates used to verify client certificates for mTLS connections. " +
 					"It must start with `-----BEGIN CERTIFICATE-----` and contain only certificates. " +
+					"Changes to line endings, whitespace, or comments are not changes. " +
 					"To load it from a file, use `file(\"${path.module}/ca.pem\")`.",
 				PlanModifiers: []planmodifier.String{
+					keepSameCertificates(),
 					stringplanmodifier.RequiresReplace(),
 				},
 				Validators: []validator.String{bundleValidator{}},
@@ -267,9 +271,13 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 	}
 
 	if !inPlace(bundle) {
-		// A PENDING resource is tainted; keep it so its upload, which may
-		// still land, goes through Delete before the replacement is created.
+		// Create could not confirm this upload, and it may still land. Keep
+		// the resource so Delete runs before the replacement is created, but
+		// clear ca_bundle so the plan replaces it even if it was untainted.
 		if state.State.ValueString() == statePending {
+			state.CABundle = types.StringNull()
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+
 			return
 		}
 
@@ -282,28 +290,47 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, *bundle))...)
 }
 
-// refreshedModel copies the API bundle into state. The stored string is kept
-// when it holds the same certificates, so a whitespace change in the API's echo
-// does not force a replacement.
+// refreshedModel copies the API bundle into state. It keeps the stored
+// ca_bundle when the API's holds the same certificates, and the stored
+// cluster_id when it spells the same UUID, so neither forces a replacement.
+// Import has no stored values.
 func refreshedModel(id management.ClusterID, prior mtlsCABundleResourceModel, bundle management.CABundle) mtlsCABundleResourceModel {
-	caBundle := bundle.CaBundle
-	if sameCertificates(prior.CABundle.ValueString(), caBundle) {
-		caBundle = prior.CABundle.ValueString()
+	caBundle := types.StringValue(bundle.CaBundle)
+	if sameCertificates(prior.CABundle.ValueString(), bundle.CaBundle) {
+		caBundle = prior.CABundle
 	}
 
-	// The validator accepts any spelling uuid.Parse does (uppercase, no
-	// dashes, URN). Keep the configured one: a canonical value would differ
-	// from config and force a replacement. Import has no prior value.
-	clusterID := prior.ClusterID
-	if priorID, err := uuid.Parse(clusterID.ValueString()); err != nil || priorID != id {
-		clusterID = types.StringValue(id.String())
+	clusterID := types.StringValue(id.String())
+	if sameUUID(prior.ClusterID.ValueString(), id.String()) {
+		clusterID = prior.ClusterID
 	}
 
 	return mtlsCABundleResourceModel{
 		ID:        types.StringValue(id.String()),
 		ClusterID: clusterID,
-		CABundle:  types.StringValue(caBundle),
+		CABundle:  caBundle,
 		State:     types.StringValue(string(bundle.State)),
+	}
+}
+
+// ModifyPlan keeps the computed state when no argument changes. The framework
+// marks computed attributes unknown when the configuration differs from the
+// stored values, which happens when keepEquivalentState keeps an equivalent
+// stored ca_bundle or cluster_id; that would plan an update with nothing to do.
+func (r *mtlsCABundleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var plan, state mtlsCABundleResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if plan.State.IsUnknown() && plan.ClusterID.Equal(state.ClusterID) && plan.CABundle.Equal(state.CABundle) {
+		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("state"), state.State)...)
 	}
 }
 
@@ -345,7 +372,8 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 
 		return
 	}
-	if gone {
+	// A PENDING upload may still land; let the removal wait settle instead.
+	if gone && state.State.ValueString() != statePending {
 		return
 	}
 
