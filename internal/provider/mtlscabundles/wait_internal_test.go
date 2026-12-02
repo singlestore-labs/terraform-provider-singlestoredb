@@ -392,12 +392,14 @@ func TestPoll(t *testing.T) {
 func TestObserverClusterGone(t *testing.T) {
 	clusterStatus := http.StatusNotFound
 	clusterBody := ""
+	lookups := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/clusters/" + testClusterID.String() + "/caBundle":
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte("not found"))
 		case "/v2/clusters/" + testClusterID.String():
+			lookups++
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(clusterStatus)
 			_, _ = w.Write([]byte(clusterBody))
@@ -413,28 +415,41 @@ func TestObserverClusterGone(t *testing.T) {
 	now := time.Now()
 	o := newObserver(c, testClusterID)
 	o.now = func() time.Time { return now }
+	// observeAfter advances the clock by d, then polls.
+	observeAfter := func(d time.Duration) observation {
+		now = now.Add(d)
 
-	require.False(t, o.observe(t.Context()).clusterGone, "a 404 cluster gets a grace period")
-	now = now.Add(clusterNotFoundGrace)
-	require.True(t, o.observe(t.Context()).clusterGone)
+		return o.observe(t.Context())
+	}
+
+	require.False(t, observeAfter(0).clusterGone, "a 404 cluster gets a grace period")
+	require.Equal(t, 1, lookups)
+
+	require.False(t, observeAfter(time.Second).clusterGone)
+	require.False(t, observeAfter(time.Second).clusterGone)
+	require.Equal(t, 1, lookups, "lookups are spaced by clusterLookupInterval")
+
+	require.True(t, observeAfter(clusterNotFoundGrace).clusterGone)
+	require.Equal(t, 2, lookups)
+	require.True(t, observeAfter(time.Second).clusterGone, "the last lookup's result is reused between lookups")
 
 	clusterStatus = http.StatusOK
 	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"ACTIVE"}`
-	require.False(t, o.observe(t.Context()).clusterGone, "the cluster exists, so the 404 means no bundle")
+	require.False(t, observeAfter(clusterLookupInterval).clusterGone, "the cluster exists, so the 404 means no bundle")
 
 	clusterStatus = http.StatusNotFound
-	require.False(t, o.observe(t.Context()).clusterGone, "the grace restarts after the cluster is found")
+	require.False(t, observeAfter(clusterLookupInterval).clusterGone, "the grace restarts after the cluster is found")
 
 	clusterStatus = http.StatusOK
 	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"TERMINATED"}`
-	require.True(t, o.observe(t.Context()).clusterGone)
+	require.True(t, observeAfter(clusterLookupInterval).clusterGone)
 
 	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"FAILED","terminatedAt":"2026-12-01T00:00:00Z"}`
-	require.True(t, o.observe(t.Context()).clusterGone)
+	require.True(t, observeAfter(clusterLookupInterval).clusterGone)
 
 	clusterStatus = http.StatusForbidden
 	clusterBody = ""
-	require.Equal(t, http.StatusForbidden, o.observe(t.Context()).status, "the lookup's authorization failure stops the wait")
+	require.Equal(t, http.StatusForbidden, observeAfter(clusterLookupInterval).status, "the lookup's authorization failure stops the wait")
 }
 
 func TestObservationString(t *testing.T) {
@@ -487,4 +502,18 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 		{0, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
 		{5 * time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
 	})
+}
+
+func TestUploadTrackerAcceptedUploadNeverLands(t *testing.T) {
+	start := time.Now()
+	u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
+
+	runSteps(t, u.decide, start, []step{
+		{time.Minute, noBundle, keepPolling, ""},
+		{uploadSettle, noBundle, failed, "accepted the upload for cluster " + testClusterID.String() + ", but no CA bundle appeared within"},
+	})
+
+	var final finalUploadError
+	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}).decide(noBundle, start.Add(uploadSettle))
+	require.False(t, errors.As(d.err, &final), "a late upload may still land, so Create records it as PENDING")
 }

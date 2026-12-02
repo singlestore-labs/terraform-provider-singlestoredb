@@ -291,6 +291,61 @@ func TestMTLSCABundleClusterIDSpelling(t *testing.T) {
 	}
 }
 
+// TestMTLSCABundleEquivalentSpellings checks that a ca_bundle with the same
+// certificates, or another spelling of the same cluster_id (as after an
+// import), plans no change. Both arguments force replacement, which would
+// remove the group's bundle.
+func TestMTLSCABundleEquivalentSpellings(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "ca-2")
+
+	reformatted := testutil.UpdatableConfig(bundleConfig(strings.ReplaceAll(ca1+"# Second CA\n"+ca2, "\n", "\r\n"))).
+		WithMTLSCABundleResource("this")("cluster_id", cty.StringVal(strings.ToUpper(clusterID.String()))).
+		String()
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1 + ca2)},
+		resource.TestStep{Config: reformatted, PlanOnly: true},
+		resource.TestStep{
+			// A different certificate is a change.
+			Config:             bundleConfig(ca2 + ca1),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+	)
+
+	posts, _ := f.counts()
+	require.Equal(t, 1, posts)
+}
+
+// TestMTLSCABundlePendingWithoutBundle checks that Read clears ca_bundle for a
+// PENDING resource while no bundle is in place, so the plan replaces it even
+// if the resource was untainted.
+func TestMTLSCABundlePendingWithoutBundle(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) {
+		f.landAfter = 1 << 30 // The upload never lands.
+		f.unauthorizedAfterPost = 1
+	})
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`recorded the bundle as PENDING`),
+		},
+		resource.TestStep{
+			RefreshState:       true,
+			ExpectNonEmptyPlan: true,
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "state", "PENDING"),
+				resource.TestCheckNoResourceAttr(resourceAddress, "ca_bundle"),
+			),
+		},
+	)
+}
+
 // TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
 // answers 500: the HTTP client retries it, and the retry gets 409 because the
 // first attempt landed. Create adopts its own bundle instead of failing.

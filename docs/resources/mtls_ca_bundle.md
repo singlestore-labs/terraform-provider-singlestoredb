@@ -150,9 +150,9 @@ mysql -u app -h "$(terraform output -raw endpoint)" -P 3306 --ssl-cert=client.pe
 ## Behavior
 
 - **One bundle per workspace group.** Clusters in a workspace group share one CA bundle. Manage it with one resource per group; a second resource for another cluster in the same group fails and suggests importing the existing bundle.
-- **Changes replace the bundle.** The API has no update. Terraform removes the old bundle, waits until it is gone, and uploads the new one, so mTLS logins that need it fail in between.
+- **Changes replace the bundle.** The API has no update. Terraform removes the old bundle, waits until it is gone, and uploads the new one, so mTLS logins that need it fail in between. Edits that keep the same certificates (line endings, whitespace, comments) and other spellings of the same `cluster_id` UUID are not changes.
 - **Uploads and removals are asynchronous.** Terraform waits until the uploaded bundle is returned consistently, or until it is gone.
-- **Unconfirmed uploads.** If Terraform cannot confirm an upload (for example, after an authentication error), it stores `state = "PENDING"` and marks the resource tainted. The next apply removes the bundle, waiting long enough to catch an upload that lands late, and uploads it again.
+- **Unconfirmed uploads.** If Terraform cannot confirm an upload (for example, after an authentication error), it stores `state = "PENDING"` and marks the resource tainted. The next apply removes the bundle, waiting long enough to catch an upload that lands late, and uploads it again. This happens even if the resource is untainted.
 - **Drift.** A bundle removed outside Terraform, or one whose last upload failed, is removed from state and uploaded on the next apply. A bundle replaced outside Terraform shows as a change to `ca_bundle`.
 - **Import.** Import by any cluster ID in the group. A group whose last upload failed has no bundle to import.
 - **Deleting the cluster in `cluster_id`.** Terraform tracks the bundle through that cluster. If it is deleted while other clusters in the group remain, the resource is removed from state although the group keeps its bundle, and creating it again fails because a bundle exists. Point `cluster_id` at a remaining cluster in the group and import the bundle.
@@ -162,12 +162,12 @@ mysql -u app -h "$(terraform output -raw endpoint)" -P 3306 --ssl-cert=client.pe
 
 ### Required
 
-- `ca_bundle` (String) The PEM-encoded CA certificates used to verify client certificates for mTLS connections. It must start with `-----BEGIN CERTIFICATE-----` and contain only certificates. To load it from a file, use `file("${path.module}/ca.pem")`.
+- `ca_bundle` (String) The PEM-encoded CA certificates used to verify client certificates for mTLS connections. It must start with `-----BEGIN CERTIFICATE-----` and contain only certificates. Changes to line endings, whitespace, or comments are not changes. To load it from a file, use `file("${path.module}/ca.pem")`.
 - `cluster_id` (String) The ID of a cluster in the workspace group. The bundle applies to every cluster in that group.
 
 ### Read-Only
 
-- `id` (String) The ID of the cluster. Equal to `cluster_id`.
+- `id` (String) The ID of the cluster: `cluster_id` in canonical UUID form.
 - `state` (String) The state of the CA bundle: `UPLOADED` when it is in place, or `ERROR` when its removal failed and it is still in place. `PENDING` means Terraform could not confirm the upload; the resource is then replaced on the next apply.
 
 ## Import
