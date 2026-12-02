@@ -12,6 +12,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/singlestore-labs/singlestore-go/management"
@@ -351,27 +353,77 @@ func TestMTLSCABundleUnconfirmedUpload(t *testing.T) {
 	require.GreaterOrEqual(t, deletes, 3, "the ignored DELETE is resent after the upload lands, plus destroy")
 }
 
-// TestMTLSCABundleResourceIntegration uploads, imports, replaces, and removes a
-// bundle on a new cluster.
-func TestMTLSCABundleResourceIntegration(t *testing.T) {
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-1")
-	ca2, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-2")
-	// Go's %q escapes are valid HCL escapes, and PEM has no ${ or %{ sequences.
-	withBundle := func(caBundle string) string {
-		return examples.ClustersResource + fmt.Sprintf(`
+// Integration-test names for the database user that requires a client certificate.
+const (
+	mtlsUser        = "mtls_app"
+	mtlsUserSubject = "/CN=mtls-app"
+	// A client presents the certificate together with this password.
+	mtlsUserPassword = "MtlsApp-Passw0rd!"
+)
+
+// mtlsIntegrationConfig is a cluster with a CA bundle, followed by extra HCL.
+// Go's %q escapes are valid HCL escapes, and PEM has no ${ or %{ sequences.
+func mtlsIntegrationConfig(caBundle string, extra ...string) string {
+	cfg := withoutOutputs(examples.ClustersResource) + fmt.Sprintf(`
 resource "singlestoredb_mtls_ca_bundle" "this" {
   cluster_id = singlestoredb_cluster.this.id
   ca_bundle  = %q
 }
 `, caBundle)
+	for _, e := range extra {
+		cfg += e
 	}
+
+	return cfg
+}
+
+// withoutOutputs drops output blocks. An import step runs in a separate
+// working directory with only the imported resource, so outputs that refer to
+// the cluster are null and the test harness fails to read the state.
+func withoutOutputs(cfg string) string {
+	file, diags := hclwrite.ParseConfig([]byte(cfg), "", hcl.InitialPos)
+	if diags.HasErrors() {
+		panic(diags)
+	}
+
+	for _, block := range file.Body().Blocks() {
+		if block.Type() == "output" {
+			file.Body().RemoveBlock(block)
+		}
+	}
+
+	return string(file.Bytes())
+}
+
+// mtlsUserHCL creates, as admin, a user that requires a client certificate
+// issued by the bundle's CA with subject mtlsUserSubject.
+var mtlsUserHCL = fmt.Sprintf(`
+resource "singlestoredb_sql_execute" "mtls_user" {
+  depends_on = [singlestoredb_mtls_ca_bundle.this]
+
+  endpoint = singlestoredb_cluster.this.endpoint
+  username = "admin"
+  password = singlestoredb_cluster.this.admin_password
+
+  execute = "CREATE USER '%[1]s'@'%%' IDENTIFIED BY '%[2]s' REQUIRE SUBJECT '%[3]s'"
+  revert  = "DROP USER '%[1]s'@'%%'"
+  query   = "SELECT user FROM information_schema.users WHERE user = '%[1]s'"
+}
+`, mtlsUser, mtlsUserPassword, mtlsUserSubject)
+
+// TestMTLSCABundleResourceIntegration uploads, imports, and replaces a bundle
+// on a new cluster, then creates a user that requires a client certificate
+// issued by the bundle's CA.
+func TestMTLSCABundleResourceIntegration(t *testing.T) {
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-2")
 
 	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
 		APIKey: os.Getenv(providerconfig.EnvTestAPIKey),
 	}, resource.TestCase{
 		Steps: []resource.TestStep{
 			{
-				Config: withBundle(ca1),
+				Config: mtlsIntegrationConfig(ca1),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPair(resourceAddress, "cluster_id", "singlestoredb_cluster.this", "id"),
 					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
@@ -384,11 +436,15 @@ resource "singlestoredb_mtls_ca_bundle" "this" {
 				ImportStateVerify: true,
 			},
 			{
-				Config: withBundle(ca2),
+				Config: mtlsIntegrationConfig(ca2),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
 					resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
 				),
+			},
+			{
+				Config: mtlsIntegrationConfig(ca2, mtlsUserHCL),
+				Check:  resource.TestCheckResourceAttr("singlestoredb_sql_execute.mtls_user", "query_results.#", "1"),
 			},
 		},
 	})
