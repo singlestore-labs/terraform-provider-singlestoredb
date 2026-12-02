@@ -244,8 +244,19 @@ func TestRemovalTrackerDecide(t *testing.T) {
 				{45 * sec, uploaded, keepPolling, ""},
 				{70 * sec, noBundle, keepPolling, ""},
 				{75 * sec, noBundle, keepPolling, ""},
-				{80 * sec, noBundle, keepPolling, ""},
-				{70*sec + uploadSettle, noBundle, succeeded, ""},
+				// The landed upload was deleted again; nothing else can land.
+				{80 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name:   "once the late upload is deleted again, its absence needs no second settle",
+			settle: uploadSettle,
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{uploadSettle - 10*time.Second, uploaded, resendDelete, ""},
+				{uploadSettle + 15*time.Second, noBundle, keepPolling, ""},
+				{uploadSettle + 20*time.Second, noBundle, keepPolling, ""},
+				{uploadSettle + 25*time.Second, noBundle, succeeded, ""},
 			},
 		},
 		{
@@ -508,6 +519,10 @@ func TestObserverClusterLookupState(t *testing.T) {
 	_ = observeAfter(time.Second)
 	require.Equal(t, before, lookups)
 	require.True(t, observeAfter(time.Second).clusterGone, "a failed lookup keeps the last result")
+
+	// A 200 without a JSON body (a proxy page) does not prove the cluster exists.
+	clusterStatus = http.StatusOK
+	require.True(t, observeAfter(clusterLookupInterval).clusterGone, "an unreadable 200 keeps the last result")
 }
 
 func TestObservationString(t *testing.T) {
@@ -547,7 +562,7 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 	runSteps(t, u.decide, start, []step{
 		{0, noBundle, keepPolling, ""},
 		{time.Minute, noBundle, keepPolling, ""},
-		{uploadSettle, noBundle, failed, "did not complete (connection reset), and no CA bundle appeared"},
+		{uploadSettle, noBundle, failed, "did not complete (connection reset), and no CA bundle appeared within 2m0s; last observed: HTTP 404, no CA bundle"},
 	})
 
 	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("x")}).
@@ -562,25 +577,17 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 	})
 }
 
-// TestUploadTrackerConfirmedUpload checks the window for a confirmed POST: a
-// slow upload that lands within uploadSettle succeeds, and one that never
-// lands fails without being final, so Create records it as PENDING.
-func TestUploadTrackerConfirmedUpload(t *testing.T) {
+// TestUploadTrackerConfirmedUploadKeepsWaiting checks that a confirmed POST
+// is not given up after uploadSettle: a slow upload must not be recorded as
+// PENDING and replaced on the next apply. The upload timeout bounds it.
+func TestUploadTrackerConfirmedUploadKeepsWaiting(t *testing.T) {
 	start := time.Now()
-	slow := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
-	runSteps(t, slow.decide, start, []step{
-		{3 * time.Minute, noBundle, keepPolling, ""},
-		{3*time.Minute + 5*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
-		{3*time.Minute + 10*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
-	})
+	u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
 
-	never := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
-	runSteps(t, never.decide, start, []step{
-		{uploadSettle - time.Second, noBundle, keepPolling, ""},
-		{uploadSettle, noBundle, failed, "accepted the upload for cluster " + testClusterID.String() + ", but no CA bundle appeared within"},
+	runSteps(t, u.decide, start, []step{
+		{uploadSettle, noBundle, keepPolling, ""},
+		{3 * uploadSettle, noBundle, keepPolling, ""},
+		{3*uploadSettle + 5*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
+		{3*uploadSettle + 10*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
 	})
-
-	var final finalUploadError
-	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}).decide(noBundle, start.Add(uploadSettle))
-	require.False(t, errors.As(d.err, &final), "a late upload may still land, so Create records it as PENDING")
 }

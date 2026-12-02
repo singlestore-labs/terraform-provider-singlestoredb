@@ -57,6 +57,8 @@ type fakeAPI struct {
 	acceptThenFailPost bool
 	// otherBundleOnPost makes the next POST find this bundle already in place.
 	otherBundleOnPost string
+	// deleteNotFoundOnce makes the next DELETE answer 404 without acting.
+	deleteNotFoundOnce bool
 
 	posts, deletes int
 }
@@ -81,6 +83,12 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclo
 		f.post(w, r)
 	case r.URL.Path == bundlePath && r.Method == http.MethodDelete:
 		f.deletes++
+		if f.deleteNotFoundOnce {
+			f.deleteNotFoundOnce = false
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
 		if f.bundle != nil && f.bundle.CaBundle != "" && f.inFlight == nil {
 			f.removeIn = f.removeAfter
 		}
@@ -486,6 +494,54 @@ func TestMTLSCABundleReplaceFromErrorState(t *testing.T) {
 			),
 		},
 	)
+}
+
+// TestMTLSCABundleDeleteNotFound covers DELETE answering 404, which the API
+// documents as a missing or terminated cluster. A confirmed resource is
+// removed from state at once; a PENDING one still runs the removal wait, so
+// an upload that lands after a transient 404 is deleted.
+func TestMTLSCABundleDeleteNotFound(t *testing.T) {
+	t.Run("confirmed resource returns at once", func(t *testing.T) {
+		f, url := startFake(t)
+		ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+		unitTest(t, url,
+			resource.TestStep{Config: bundleConfig(ca1)},
+			resource.TestStep{
+				PreConfig: func() { f.set(func(f *fakeAPI) { f.deleteNotFoundOnce = true }) },
+				Config:    bundleConfig(ca1),
+				Destroy:   true,
+			},
+		)
+
+		_, deletes := f.counts()
+		require.Equal(t, 1, deletes, "no removal wait, so no resent DELETE")
+	})
+
+	t.Run("PENDING resource still waits", func(t *testing.T) {
+		f, url := startFake(t)
+		ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+		f.set(func(f *fakeAPI) {
+			f.landAfter = 8
+			f.unauthorizedAfterPost = 1
+		})
+
+		unitTest(t, url,
+			resource.TestStep{
+				Config:      bundleConfig(ca1),
+				ExpectError: regexp.MustCompile(`recorded the bundle as PENDING`),
+			},
+			resource.TestStep{
+				PreConfig: func() { f.set(func(f *fakeAPI) { f.deleteNotFoundOnce = true }) },
+				Config:    bundleConfig(ca1),
+				Check:     resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+			},
+		)
+
+		posts, deletes := f.counts()
+		require.Equal(t, 2, posts)
+		require.GreaterOrEqual(t, deletes, 3, "the 404 DELETE, the resend after the upload landed, and destroy")
+	})
 }
 
 // TestMTLSCABundleUnconfirmedUpload covers an upload the wait could not confirm:
