@@ -52,6 +52,7 @@ var (
 	ClustersListDataSource           = mustRead("data-sources/singlestoredb_clusters/data-source.tf")
 	ClustersResource                 = mustRead("resources/singlestoredb_cluster/resource.tf")
 	WorkspaceWithSQLResource         = mustRead("resources/singlestoredb_workspace_with_sql/resource.tf")
+	MTLSCABundleResource             = mustRead("resources/singlestoredb_mtls_ca_bundle/resource.tf")
 )
 
 func mustRead(path string) string {

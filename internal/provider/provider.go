@@ -17,6 +17,7 @@ import (
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/config"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/flow"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/invitations"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/privateconnections"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/projects"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/regions"
@@ -206,6 +207,7 @@ func (p *singlestoreProvider) Resources(_ context.Context) []func() resource.Res
 		projects.NewResource,
 		sql.NewResource,
 		clusters.NewResource,
+		mtlscabundles.NewResource,
 	}
 }
 
