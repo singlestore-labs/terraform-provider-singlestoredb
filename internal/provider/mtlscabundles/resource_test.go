@@ -51,6 +51,11 @@ type fakeAPI struct {
 	unauthorizedGETs int
 	// unauthorizedAfterPost sets unauthorizedGETs on the next POST.
 	unauthorizedAfterPost int
+	// acceptThenFailPost makes the next POST land the bundle but answer 500,
+	// so the HTTP client retries it and gets 409.
+	acceptThenFailPost bool
+	// otherBundleOnPost makes the next POST find this bundle already in place.
+	otherBundleOnPost string
 
 	posts, deletes int
 }
@@ -126,6 +131,19 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 	require.NoError(f.t, err)
 	var upload management.CABundleUpload
 	require.NoError(f.t, json.Unmarshal(body, &upload))
+
+	if f.acceptThenFailPost {
+		f.acceptThenFailPost = false
+		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: upload.CaBundle}
+		w.WriteHeader(http.StatusInternalServerError)
+
+		return
+	}
+
+	if f.otherBundleOnPost != "" {
+		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: f.otherBundleOnPost}
+		f.otherBundleOnPost = ""
+	}
 
 	if f.bundle != nil && f.bundle.CaBundle != "" {
 		w.WriteHeader(http.StatusConflict)
@@ -235,6 +253,41 @@ func TestMTLSCABundleExistingBundle(t *testing.T) {
 
 	posts, _ := f.counts()
 	require.Zero(t, posts)
+}
+
+// TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
+// answers 500: the HTTP client retries it, and the retry gets 409 because the
+// first attempt landed. Create adopts its own bundle instead of failing.
+func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.acceptThenFailPost = true })
+
+	unitTest(t, url, resource.TestStep{
+		Config: bundleConfig(ca1),
+		Check: resource.ComposeAggregateTestCheckFunc(
+			resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+			resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+		),
+	})
+
+	posts, _ := f.counts()
+	require.Equal(t, 2, posts, "the HTTP client retried the POST")
+}
+
+func TestMTLSCABundleConflictWithAnotherBundle(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	other, _ := mtlscabundles.NewTestCAPEM(t, "other")
+	f.set(func(f *fakeAPI) { f.otherBundleOnPost = other })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)already has an mTLS CA bundle.*terraform import`),
+	})
+
+	_, deletes := f.counts()
+	require.Zero(t, deletes, "nothing was recorded, so the other bundle is left alone")
 }
 
 func TestMTLSCABundleUploadErrorIsNotRecorded(t *testing.T) {

@@ -35,7 +35,22 @@ func TestValidateBundle(t *testing.T) {
 		{
 			name:    "certificate header without a decodable block",
 			bundle:  "-----BEGIN CERTIFICATE-----\nnot base64\n",
-			wantErr: "no PEM certificate",
+			wantErr: "1 of 1 PEM blocks could not be decoded",
+		},
+		{
+			name:    "truncated block after a certificate",
+			bundle:  ca1 + "-----BEGIN CERTIFICATE-----\nMIIB\n",
+			wantErr: "1 of 2 PEM blocks could not be decoded",
+		},
+		{
+			name:    "block with invalid base64 after a certificate",
+			bundle:  ca1 + "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+			wantErr: "1 of 2 PEM blocks could not be decoded",
+		},
+		{
+			name:    "undecodable block between certificates",
+			bundle:  ca1 + "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n" + ca2,
+			wantErr: "1 of 3 PEM blocks could not be decoded",
 		},
 	}
 
@@ -65,4 +80,5 @@ func TestSameCertificates(t *testing.T) {
 	require.False(t, sameCertificates(ca1, ca1+ca2))
 	require.False(t, sameCertificates("", ""), "an empty bundle is never the same")
 	require.False(t, sameCertificates("garbage", "garbage"))
+	require.False(t, sameCertificates(ca1, ca1+"-----BEGIN CERTIFICATE-----\nMIIB\n"), "a truncated block is not ignored")
 }
