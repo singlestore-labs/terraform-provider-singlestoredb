@@ -1,0 +1,51 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle/resource.tf" }}
+
+### End-to-end mTLS
+
+This example creates a cluster, a private CA, the CA bundle, a client certificate, and a database user that can log in only with that certificate.
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle_end_to_end/resource.tf" }}
+
+To connect as `app`:
+
+```shell
+terraform output -raw client_cert_pem > client.pem
+terraform output -raw client_key_pem > client-key.pem
+mysql -u app -h "$(terraform output -raw endpoint)" -P 3306 --ssl-cert=client.pem --ssl-key=client-key.pem -e 'select 1'
+```
+
+## Behavior
+
+- **One bundle per workspace group.** Clusters in a workspace group share one CA bundle. Manage it with one resource per group; a second resource for another cluster in the same group fails and suggests importing the existing bundle.
+- **Changes replace the bundle.** The API has no update. Terraform removes the old bundle, waits until it is gone, and uploads the new one, so mTLS logins that need it fail in between.
+- **Uploads and removals are asynchronous.** Terraform waits until the uploaded bundle is returned consistently, or until it is gone.
+- **Unconfirmed uploads.** If Terraform cannot confirm an upload (for example, after an authentication error), it stores `state = "PENDING"` and marks the resource tainted. The next apply removes the bundle, waiting long enough to catch an upload that lands late, and uploads it again.
+- **Drift.** A bundle removed outside Terraform, or one whose last upload failed, is removed from state and uploaded on the next apply. A bundle replaced outside Terraform shows as a change to `ca_bundle`.
+- **Import.** Import by any cluster ID in the group. A group whose last upload failed has no bundle to import.
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Import
+
+Import is supported using the following syntax:
+
+In Terraform v1.5.0 and later, the [`import` block](https://developer.hashicorp.com/terraform/language/import) can be used with the `id` attribute, for example:
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle/import-by-string-id.tf" }}
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+{{ codefile "shell" "examples/resources/singlestoredb_mtls_ca_bundle/import.sh" }}
