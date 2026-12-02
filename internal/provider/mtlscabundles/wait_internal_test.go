@@ -452,6 +452,74 @@ func TestObserverClusterGone(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, observeAfter(clusterLookupInterval).status, "the lookup's authorization failure stops the wait")
 }
 
+func TestObserverClusterLookupState(t *testing.T) {
+	bundleStatus := http.StatusNotFound
+	clusterStatus := http.StatusNotFound
+	failLookup := false
+	lookups := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/clusters/" + testClusterID.String() + "/caBundle":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(bundleStatus)
+			if bundleStatus == http.StatusOK {
+				_, _ = w.Write([]byte(`{"caBundle":"b","state":"UPLOADED"}`))
+			}
+		case "/v2/clusters/" + testClusterID.String():
+			lookups++
+			if failLookup {
+				// Hijack and close to make the request fail without a status.
+				hj, ok := w.(http.Hijacker)
+				require.True(t, ok)
+				conn, _, err := hj.Hijack()
+				require.NoError(t, err)
+				_ = conn.Close()
+
+				return
+			}
+			w.WriteHeader(clusterStatus)
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	c, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	now := time.Now()
+	o := newObserver(c, testClusterID)
+	o.now = func() time.Time { return now }
+	observeAfter := func(d time.Duration) observation {
+		now = now.Add(d)
+
+		return o.observe(t.Context())
+	}
+
+	// A transient cluster 404, then the bundle is readable for longer than
+	// the grace: the earlier 404 must not count once the bundle is gone.
+	require.False(t, observeAfter(0).clusterGone)
+	bundleStatus = http.StatusOK
+	require.Equal(t, http.StatusOK, observeAfter(clusterNotFoundGrace+time.Second).status)
+	bundleStatus = http.StatusNotFound
+	require.False(t, observeAfter(time.Second).clusterGone, "the grace starts over after the cluster was proven to exist")
+
+	// A failed lookup is retried on the next 404 instead of after the interval.
+	// Go's transport may retry the dropped GET, so compare counts, not totals.
+	failLookup = true
+	_ = observeAfter(clusterLookupInterval)
+	afterFirst := lookups
+	_ = observeAfter(time.Second)
+	require.Greater(t, lookups, afterFirst, "the failed lookup is retried within the interval")
+
+	// A lookup that gets a response is not repeated within the interval.
+	failLookup = false
+	_ = observeAfter(time.Second)
+	afterAnswered := lookups
+	_ = observeAfter(time.Second)
+	require.Equal(t, afterAnswered, lookups)
+}
+
 func TestObservationString(t *testing.T) {
 	require.Equal(t, "HTTP 404, no CA bundle", noBundle.String())
 	require.Equal(t, "HTTP 404, cluster deleted or terminated", clusterGone.String())
@@ -504,16 +572,17 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 	})
 }
 
-func TestUploadTrackerAcceptedUploadNeverLands(t *testing.T) {
+// TestUploadTrackerConfirmedUploadKeepsWaiting checks that a confirmed POST
+// is not given up after uploadSettle: a slow upload must not be recorded as
+// PENDING and replaced on the next apply.
+func TestUploadTrackerConfirmedUploadKeepsWaiting(t *testing.T) {
 	start := time.Now()
 	u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
 
 	runSteps(t, u.decide, start, []step{
-		{time.Minute, noBundle, keepPolling, ""},
-		{uploadSettle, noBundle, failed, "accepted the upload for cluster " + testClusterID.String() + ", but no CA bundle appeared within"},
+		{uploadSettle, noBundle, keepPolling, ""},
+		{2 * uploadSettle, noBundle, keepPolling, ""},
+		{2*uploadSettle + 5*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
+		{2*uploadSettle + 10*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
 	})
-
-	var final finalUploadError
-	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}).decide(noBundle, start.Add(uploadSettle))
-	require.False(t, errors.As(d.err, &final), "a late upload may still land, so Create records it as PENDING")
 }

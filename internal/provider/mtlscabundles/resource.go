@@ -29,7 +29,6 @@ const statePending = string(management.CABundleStatePENDING)
 var (
 	_ resource.ResourceWithConfigure   = &mtlsCABundleResource{}
 	_ resource.ResourceWithImportState = &mtlsCABundleResource{}
-	_ resource.ResourceWithModifyPlan  = &mtlsCABundleResource{}
 )
 
 type mtlsCABundleResource struct {
@@ -88,6 +87,13 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"state": schema.StringAttribute{
 				Computed: true,
+				// Every argument forces replacement, and a replacement is planned
+				// as a create without prior state, so a stale value cannot leak.
+				// Without this, keepEquivalentState keeping an equivalent stored
+				// argument would plan an update with nothing to do.
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
 				MarkdownDescription: "The state of the CA bundle: `UPLOADED` when it is in place, or `ERROR` when its removal failed and it is still in place. " +
 					"`PENDING` means Terraform could not confirm the upload; the resource is then replaced on the next apply.",
 			},
@@ -292,8 +298,10 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 
 // refreshedModel copies the API bundle into state. It keeps the stored
 // ca_bundle when the API's holds the same certificates, and the stored
-// cluster_id when it spells the same UUID, so neither forces a replacement.
-// Import has no stored values.
+// cluster_id when it spells the same UUID. keepEquivalentState already
+// prevents a replacement; keeping the values here also keeps -refresh-only
+// from reporting them as changed outside Terraform. Import has no stored
+// values.
 func refreshedModel(id management.ClusterID, prior mtlsCABundleResourceModel, bundle management.CABundle) mtlsCABundleResourceModel {
 	caBundle := types.StringValue(bundle.CaBundle)
 	if sameCertificates(prior.CABundle.ValueString(), bundle.CaBundle) {
@@ -310,27 +318,6 @@ func refreshedModel(id management.ClusterID, prior mtlsCABundleResourceModel, bu
 		ClusterID: clusterID,
 		CABundle:  caBundle,
 		State:     types.StringValue(string(bundle.State)),
-	}
-}
-
-// ModifyPlan keeps the computed state when no argument changes. The framework
-// marks computed attributes unknown when the configuration differs from the
-// stored values, which happens when keepEquivalentState keeps an equivalent
-// stored ca_bundle or cluster_id; that would plan an update with nothing to do.
-func (r *mtlsCABundleResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
-		return
-	}
-
-	var plan, state mtlsCABundleResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
-	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	if plan.State.IsUnknown() && plan.ClusterID.Equal(state.ClusterID) && plan.CABundle.Equal(state.CABundle) {
-		resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("state"), state.State)...)
 	}
 }
 
@@ -372,8 +359,9 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 
 		return
 	}
-	// A PENDING upload may still land; let the removal wait settle instead.
-	if gone && state.State.ValueString() != statePending {
+	// DELETE returns 404 only for a missing or terminated cluster, so no
+	// upload, not even a PENDING one, can land.
+	if gone {
 		return
 	}
 
