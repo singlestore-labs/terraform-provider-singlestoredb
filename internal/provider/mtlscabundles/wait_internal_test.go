@@ -1,0 +1,442 @@
+package mtlscabundles
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/singlestore-labs/singlestore-go/management"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/util"
+	"github.com/stretchr/testify/require"
+)
+
+var testClusterID = uuid.MustParse("3ca3d359-021d-45ed-86cb-38b8d14ac507")
+
+func ok200(state management.CABundleState, bundle string, msg ...string) observation {
+	b := &management.CABundle{State: state, CaBundle: bundle}
+	if len(msg) > 0 {
+		b.ErrorMessage = util.Ptr(msg[0])
+	}
+
+	return observation{status: http.StatusOK, bundle: b}
+}
+
+var (
+	noBundle    = observation{status: http.StatusNotFound}
+	clusterGone = observation{status: http.StatusNotFound, clusterGone: true}
+	transient   = observation{err: errors.New("connection reset")}
+	serverError = observation{status: http.StatusInternalServerError}
+	noJSON      = observation{status: http.StatusOK}
+)
+
+type step struct {
+	at   time.Duration // since POST or DELETE
+	obs  observation
+	want outcome
+	err  string
+}
+
+func runSteps(t *testing.T, decide func(observation, time.Time) decision, start time.Time, steps []step) {
+	t.Helper()
+
+	for i, s := range steps {
+		d := decide(s.obs, start.Add(s.at))
+		require.Equalf(t, s.want, d.outcome, "step %d (%s): %v", i, s.obs, d.err)
+		if s.err != "" {
+			require.ErrorContainsf(t, d.err, s.err, "step %d", i)
+		}
+	}
+}
+
+func TestUploadTrackerDecide(t *testing.T) {
+	const want = "bundle-A"
+	start := time.Now()
+	sec := time.Second
+
+	tests := []struct {
+		name     string
+		hadError bool
+		steps    []step
+	}{
+		{
+			name: "404 while uploading, then stable match",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{10 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{15 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{20 * sec, ok200(management.CABundleStateUPLOADED, want), succeeded, ""},
+			},
+		},
+		{
+			name: "a non-matching reading resets the streak",
+			steps: []step{
+				{0, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{5 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{10 * sec, serverError, keepPolling, ""},
+				{15 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{20 * sec, ok200(management.CABundleStatePENDING, ""), keepPolling, ""},
+				{25 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{30 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{35 * sec, ok200(management.CABundleStateUPLOADED, want), succeeded, ""},
+			},
+		},
+		{
+			name: "transient errors and non-JSON bodies keep polling",
+			steps: []step{
+				{0, transient, keepPolling, ""},
+				{5 * sec, serverError, keepPolling, ""},
+				{10 * sec, noJSON, keepPolling, ""},
+				{15 * sec, observation{status: http.StatusTooManyRequests}, keepPolling, ""},
+			},
+		},
+		{
+			name:  "401 stops",
+			steps: []step{{0, observation{status: http.StatusUnauthorized}, failed, "authentication"}},
+		},
+		{
+			name:  "403 stops",
+			steps: []step{{0, observation{status: http.StatusForbidden}, failed, "authentication"}},
+		},
+		{
+			name:  "cluster deleted stops",
+			steps: []step{{0, clusterGone, failed, "deleted or terminated"}},
+		},
+		{
+			name: "another upload wins: tolerated until the settle window",
+			steps: []step{
+				{0, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
+				{time.Minute, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
+				{uploadSettle, ok200(management.CABundleStateUPLOADED, "bundle-B"), failed, "another upload replaced"},
+			},
+		},
+		{
+			name: "a transient other bundle before ours lands",
+			steps: []step{
+				{0, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
+				{5 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{10 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{15 * sec, ok200(management.CABundleStateUPLOADED, want), succeeded, ""},
+			},
+		},
+		{
+			name:  "ERROR without an earlier ERROR stops",
+			steps: []step{{5 * sec, ok200(management.CABundleStateERROR, "", "bad cert"), failed, "failed: bad cert"}},
+		},
+		{
+			name:     "ERROR with an earlier ERROR is tolerated until the settle window",
+			hadError: true,
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "", "old failure"), keepPolling, ""},
+				{uploadSettle, ok200(management.CABundleStateERROR, "", "old failure"), failed, "may be from an upload before this one"},
+			},
+		},
+		{
+			name:     "earlier ERROR replaced by our upload",
+			hadError: true,
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "", "old failure"), keepPolling, ""},
+				{30 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{35 * sec, ok200(management.CABundleStateUPLOADED, want), keepPolling, ""},
+				{40 * sec, ok200(management.CABundleStateUPLOADED, want), succeeded, ""},
+			},
+		},
+		{
+			name: "unknown state keeps polling",
+			steps: []step{
+				{0, ok200("SOMETHING_NEW", want), keepPolling, ""},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := &uploadTracker{id: testClusterID, want: want, threshold: 3, hadError: tt.hadError, posted: start}
+			runSteps(t, u.decide, start, tt.steps)
+		})
+	}
+}
+
+func TestUploadTrackerMatchesNormalizedEcho(t *testing.T) {
+	ca, _ := newTestCAPEM(t, "ca")
+	u := &uploadTracker{id: testClusterID, want: ca, threshold: 1, posted: time.Now()}
+	d := u.decide(ok200(management.CABundleStateUPLOADED, strings.ReplaceAll(ca, "\n", "\r\n")), time.Now())
+	require.Equal(t, succeeded, d.outcome)
+}
+
+func TestRemovalTrackerDecide(t *testing.T) {
+	start := time.Now()
+	sec := time.Second
+	uploaded := ok200(management.CABundleStateUPLOADED, "bundle-A")
+
+	tests := []struct {
+		name     string
+		settle   time.Duration
+		hadError bool
+		steps    []step
+	}{
+		{
+			name: "old bundle while removing, then stable 404",
+			steps: []step{
+				{sec, uploaded, keepPolling, ""},
+				{20 * sec, uploaded, keepPolling, ""},
+				{25 * sec, noBundle, keepPolling, ""},
+				{30 * sec, noBundle, keepPolling, ""},
+				{35 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name: "transient errors neither confirm nor reset the removal",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, serverError, keepPolling, ""},
+				{10 * sec, transient, keepPolling, ""},
+				{15 * sec, noBundle, keepPolling, ""},
+				{20 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name:  "cluster deleted means the bundle is gone",
+			steps: []step{{0, clusterGone, succeeded, ""}},
+		},
+		{
+			name: "ERROR from a failed upload means nothing is in place",
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "", "upload failed"), keepPolling, ""},
+				{5 * sec, ok200(management.CABundleStateERROR, "", "upload failed"), keepPolling, ""},
+				{10 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name:  "ERROR with the bundle in place stops",
+			steps: []step{{25 * sec, ok200(management.CABundleStateERROR, "bundle-A", "removal failed"), failed, "still in place"}},
+		},
+		{
+			name:     "ERROR with the bundle in place after an earlier failed removal waits for the settle window",
+			hadError: true,
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), keepPolling, ""},
+				{30 * sec, noBundle, keepPolling, ""},
+				{35 * sec, noBundle, keepPolling, ""},
+				{40 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name:     "persistent ERROR after an earlier failed removal stops after the settle window",
+			hadError: true,
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), keepPolling, ""},
+				{uploadSettle, ok200(management.CABundleStateERROR, "bundle-A", "old"), failed, "may be from a removal before this one"},
+			},
+		},
+		{
+			name:   "upload in flight: the bundle lands after the DELETE and is deleted again",
+			settle: uploadSettle,
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, noBundle, keepPolling, ""},
+				{10 * sec, noBundle, keepPolling, ""},
+				{40 * sec, uploaded, resendDelete, ""},
+				{45 * sec, uploaded, keepPolling, ""},
+				{70 * sec, noBundle, keepPolling, ""},
+				{75 * sec, noBundle, keepPolling, ""},
+				{80 * sec, noBundle, keepPolling, ""},
+				{70*sec + uploadSettle, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name: "a bundle still in place long after the DELETE gets another DELETE",
+			steps: []step{
+				{5 * sec, uploaded, keepPolling, ""},
+				{uploadSettle, uploaded, resendDelete, ""},
+				{uploadSettle + 5*sec, uploaded, keepPolling, ""},
+			},
+		},
+		{
+			name:  "401 stops",
+			steps: []step{{0, observation{status: http.StatusUnauthorized}, failed, "authentication"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &removalTracker{id: testClusterID, threshold: 3, settle: tt.settle, hadError: tt.hadError, deleted: start}
+			runSteps(t, r.decide, start, tt.steps)
+		})
+	}
+}
+
+func TestPoll(t *testing.T) {
+	defer setPollInterval(time.Millisecond)()
+
+	t.Run("succeeds", func(t *testing.T) {
+		n := 0
+		last, err := poll(t.Context(), time.Second,
+			func(context.Context) observation {
+				n++
+
+				return noBundle
+			},
+			func(observation, time.Time) decision {
+				if n == 3 {
+					return decision{outcome: succeeded}
+				}
+
+				return decision{outcome: keepPolling}
+			}, nil, time.Now)
+		require.NoError(t, err)
+		require.Equal(t, noBundle, last)
+	})
+
+	t.Run("fails with the decision error", func(t *testing.T) {
+		_, err := poll(t.Context(), time.Second,
+			func(context.Context) observation { return noBundle },
+			func(observation, time.Time) decision { return decision{outcome: failed, err: errors.New("boom")} },
+			nil, time.Now)
+		require.EqualError(t, err, "boom")
+	})
+
+	t.Run("times out with the last observation", func(t *testing.T) {
+		_, err := poll(t.Context(), 20*time.Millisecond,
+			func(context.Context) observation { return ok200(management.CABundleStatePENDING, "") },
+			func(observation, time.Time) decision { return decision{outcome: keepPolling} },
+			nil, time.Now)
+		require.ErrorContains(t, err, "timed out after 20ms; last observed: HTTP 200, state PENDING")
+	})
+
+	t.Run("a request cut off by the deadline does not replace the last observation", func(t *testing.T) {
+		n := 0
+		_, err := poll(t.Context(), 50*time.Millisecond,
+			func(ctx context.Context) observation {
+				n++
+				if n == 1 {
+					return noBundle
+				}
+				<-ctx.Done()
+
+				return observation{err: ctx.Err()}
+			},
+			func(observation, time.Time) decision { return decision{outcome: keepPolling} },
+			nil, time.Now)
+		require.ErrorContains(t, err, "last observed: HTTP 404, no CA bundle")
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		_, err := poll(ctx, time.Minute,
+			func(context.Context) observation {
+				cancel()
+
+				return noBundle
+			},
+			func(observation, time.Time) decision { return decision{outcome: keepPolling} },
+			nil, time.Now)
+		require.ErrorContains(t, err, "canceled")
+	})
+
+	t.Run("resends DELETE", func(t *testing.T) {
+		resent := 0
+		n := 0
+		_, err := poll(t.Context(), time.Second,
+			func(context.Context) observation {
+				n++
+
+				return noBundle
+			},
+			func(observation, time.Time) decision {
+				switch n {
+				case 1:
+					return decision{outcome: resendDelete}
+				case 2:
+					return decision{outcome: succeeded}
+				}
+
+				return decision{outcome: keepPolling}
+			},
+			func(context.Context) error {
+				resent++
+
+				return nil
+			}, time.Now)
+		require.NoError(t, err)
+		require.Equal(t, 1, resent)
+	})
+}
+
+func TestObserverClusterGone(t *testing.T) {
+	clusterStatus := http.StatusNotFound
+	clusterBody := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/clusters/" + testClusterID.String() + "/caBundle":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("not found"))
+		case "/v2/clusters/" + testClusterID.String():
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(clusterStatus)
+			_, _ = w.Write([]byte(clusterBody))
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	c, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	now := time.Now()
+	o := newObserver(c, testClusterID)
+	o.now = func() time.Time { return now }
+
+	require.False(t, o.observe(t.Context()).clusterGone, "a 404 cluster gets a grace period")
+	now = now.Add(clusterNotFoundGrace)
+	require.True(t, o.observe(t.Context()).clusterGone)
+
+	clusterStatus = http.StatusOK
+	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"ACTIVE"}`
+	require.False(t, o.observe(t.Context()).clusterGone, "the cluster exists, so the 404 means no bundle")
+
+	clusterStatus = http.StatusNotFound
+	require.False(t, o.observe(t.Context()).clusterGone, "the grace restarts after the cluster is found")
+
+	clusterStatus = http.StatusOK
+	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"TERMINATED"}`
+	require.True(t, o.observe(t.Context()).clusterGone)
+
+	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"FAILED","terminatedAt":"2026-12-01T00:00:00Z"}`
+	require.True(t, o.observe(t.Context()).clusterGone)
+}
+
+func TestObservationString(t *testing.T) {
+	require.Equal(t, "HTTP 404, no CA bundle", noBundle.String())
+	require.Equal(t, "HTTP 404, cluster deleted or terminated", clusterGone.String())
+	require.Equal(t, "request failed: connection reset", transient.String())
+	require.Equal(t, "HTTP 200 without a JSON CA bundle", noJSON.String())
+	require.Equal(t, "HTTP 500 Internal Server Error", serverError.String())
+	require.Equal(t, "HTTP 200, state ERROR, 0-byte bundle, error: bad", ok200(management.CABundleStateERROR, "", "bad").String())
+}
+
+// TestUploadTrackerFinalErrors pins which failures mean the upload will not
+// land; Create records the resource only for the others.
+func TestUploadTrackerFinalErrors(t *testing.T) {
+	start := time.Now()
+	isFinal := func(d decision) bool {
+		var final finalUploadError
+
+		return errors.As(d.err, &final)
+	}
+	newTracker := func(hadError bool) *uploadTracker {
+		return &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 3, hadError: hadError, posted: start}
+	}
+
+	require.True(t, isFinal(newTracker(false).decide(clusterGone, start)))
+	require.True(t, isFinal(newTracker(false).decide(ok200(management.CABundleStateERROR, "", "bad"), start)))
+	require.True(t, isFinal(newTracker(false).decide(ok200(management.CABundleStateUPLOADED, "bundle-B"), start.Add(uploadSettle))))
+	require.False(t, isFinal(newTracker(false).decide(observation{status: http.StatusUnauthorized}, start)))
+	require.False(t, isFinal(newTracker(true).decide(ok200(management.CABundleStateERROR, "", "old"), start.Add(uploadSettle))),
+		"the ERROR may be from an earlier upload, and this one may still land")
+}
