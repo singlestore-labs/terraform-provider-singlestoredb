@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID (PLAT-8264).
+
+### Dependencies
+
+- Bump `github.com/singlestore-labs/singlestore-go/management` from 1.2.178-dev to 1.2.183-dev (PLAT-8264).
 
 ## v0.2.0 - 2026-11-19
 

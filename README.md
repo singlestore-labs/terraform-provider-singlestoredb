@@ -116,6 +116,19 @@ Management API generates the cluster admin password and ignores a password sent 
 
 Read the password from state or from the sensitive output in the example above.
 
+### mTLS client certificates
+
+To require client certificates for database users, upload the CA that issued them with `singlestoredb_mtls_ca_bundle`, then create users with `REQUIRE SUBJECT`. The bundle applies to the whole workspace group:
+
+```terraform
+resource "singlestoredb_mtls_ca_bundle" "this" {
+  cluster_id = singlestoredb_cluster.this.id
+  ca_bundle  = file("${path.module}/client-ca.pem")
+}
+```
+
+See the [resource documentation](docs/resources/mtls_ca_bundle.md) for an end-to-end example.
+
 ## Known limitations
 
 `singlestoredb_cluster` follows `/v2/clusters`, so the API limitations are carried over to the provider. These may be relaxed in the future releases.
