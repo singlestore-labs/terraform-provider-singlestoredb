@@ -458,6 +458,36 @@ func TestMTLSCABundleFailedRemovalKeepsResource(t *testing.T) {
 	)
 }
 
+// TestMTLSCABundleReplaceFromErrorState replaces a resource whose stored state
+// is ERROR without a taint. state uses UseStateForUnknown; a replacement must
+// still plan it as unknown, or Terraform would reject the UPLOADED result.
+func TestMTLSCABundleReplaceFromErrorState(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "ca-2")
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
+		resource.TestStep{
+			PreConfig: func() {
+				f.set(func(f *fakeAPI) {
+					f.bundle = &management.CABundle{State: management.CABundleStateERROR, CaBundle: ca1, ErrorMessage: ptr("removal failed")}
+				})
+			},
+			RefreshState: true,
+			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "ERROR"),
+		},
+		resource.TestStep{
+			// Refresh still reads ERROR, so the replacement is planned from it.
+			Config: bundleConfig(ca2),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
+				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+			),
+		},
+	)
+}
+
 // TestMTLSCABundleUnconfirmedUpload covers an upload the wait could not confirm:
 // the resource is stored as PENDING and tainted, Read keeps it while the bundle
 // is absent, and Delete removes the bundle when it lands even though the API
