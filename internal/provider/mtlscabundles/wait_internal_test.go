@@ -357,13 +357,35 @@ func TestPoll(t *testing.T) {
 
 				return decision{outcome: keepPolling}
 			},
-			func(context.Context) error {
+			func(context.Context) (int, error) {
 				resent++
 
-				return nil
+				return http.StatusNoContent, nil
 			}, time.Now)
 		require.NoError(t, err)
 		require.Equal(t, 1, resent)
+	})
+
+	t.Run("a resent DELETE that returns 403 stops the wait", func(t *testing.T) {
+		resent := 0
+		_, err := poll(t.Context(), time.Minute,
+			func(context.Context) observation { return ok200(management.CABundleStateUPLOADED, "bundle-A") },
+			func(observation, time.Time) decision { return decision{outcome: resendDelete} },
+			func(context.Context) (int, error) {
+				resent++
+
+				return http.StatusForbidden, errors.New("forbidden")
+			}, time.Now)
+		require.ErrorContains(t, err, "resending DELETE: status code Forbidden; authentication or authorization failure")
+		require.Equal(t, 1, resent, "no further DELETE after an authorization failure")
+	})
+
+	t.Run("a transient resend failure keeps polling and is reported on timeout", func(t *testing.T) {
+		_, err := poll(t.Context(), 20*time.Millisecond,
+			func(context.Context) observation { return ok200(management.CABundleStateUPLOADED, "bundle-A") },
+			func(observation, time.Time) decision { return decision{outcome: resendDelete} },
+			func(context.Context) (int, error) { return 0, errors.New("connection reset") }, time.Now)
+		require.ErrorContains(t, err, "timed out")
 	})
 }
 
@@ -409,6 +431,10 @@ func TestObserverClusterGone(t *testing.T) {
 
 	clusterBody = `{"clusterID":"` + testClusterID.String() + `","name":"c","state":"FAILED","terminatedAt":"2026-12-01T00:00:00Z"}`
 	require.True(t, o.observe(t.Context()).clusterGone)
+
+	clusterStatus = http.StatusForbidden
+	clusterBody = ""
+	require.Equal(t, http.StatusForbidden, o.observe(t.Context()).status, "the lookup's authorization failure stops the wait")
 }
 
 func TestObservationString(t *testing.T) {
@@ -439,4 +465,26 @@ func TestUploadTrackerFinalErrors(t *testing.T) {
 	require.False(t, isFinal(newTracker(false).decide(observation{status: http.StatusUnauthorized}, start)))
 	require.False(t, isFinal(newTracker(true).decide(ok200(management.CABundleStateERROR, "", "old"), start.Add(uploadSettle))),
 		"the ERROR may be from an earlier upload, and this one may still land")
+}
+
+func TestUploadTrackerUncertainSubmission(t *testing.T) {
+	start := time.Now()
+	u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("connection reset")}
+
+	runSteps(t, u.decide, start, []step{
+		{0, noBundle, keepPolling, ""},
+		{time.Minute, noBundle, keepPolling, ""},
+		{uploadSettle, noBundle, failed, "did not complete (connection reset), and no CA bundle appeared"},
+	})
+
+	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("x")}).
+		decide(noBundle, start.Add(uploadSettle))
+	var final finalUploadError
+	require.False(t, errors.As(d.err, &final), "the upload may still land, so Create records it as PENDING")
+
+	landed := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("POST returned 409 Conflict")}
+	runSteps(t, landed.decide, start, []step{
+		{0, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
+		{5 * time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
+	})
 }

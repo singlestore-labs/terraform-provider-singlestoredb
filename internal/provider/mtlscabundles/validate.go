@@ -13,7 +13,10 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 )
 
-const pemCertificateType = "CERTIFICATE"
+const (
+	pemCertificateType = "CERTIFICATE"
+	pemBeginPrefix     = "-----BEGIN "
+)
 
 var errEmptyBundle = errors.New("the CA bundle is empty")
 
@@ -35,27 +38,27 @@ func validateBundle(bundle string) error {
 
 	// The API rejects a bundle that does not start with a certificate block,
 	// including one with a leading blank line.
-	if !strings.HasPrefix(bundle, "-----BEGIN "+pemCertificateType+"-----") {
+	if !strings.HasPrefix(bundle, pemBeginPrefix+pemCertificateType+"-----") {
 		return errors.New("the CA bundle must start with -----BEGIN CERTIFICATE-----, without leading whitespace")
 	}
 
-	certs, err := parseCertificates(bundle)
-	if err != nil {
-		return err
-	}
+	// The prefix check guarantees a BEGIN line, so a bundle without a
+	// decodable certificate fails in parseCertificates.
+	_, err := parseCertificates(bundle)
 
-	if len(certs) == 0 {
-		return errors.New("the CA bundle contains no PEM certificate")
-	}
-
-	return nil
+	return err
 }
 
 // parseCertificates decodes every PEM block in bundle and returns the DER bytes
-// of each certificate. A block of any other type, or a certificate that does
-// not parse, is an error.
+// of each certificate. A block of any other type, a certificate that does not
+// parse, or a block that does not decode is an error.
 func parseCertificates(bundle string) ([][]byte, error) {
 	var ders [][]byte
+
+	// pem.Decode skips a block it cannot decode, such as a truncated one or
+	// one with invalid base64, and moves on to the next. Count the BEGIN
+	// lines so a skipped block is reported instead of ignored.
+	begins := strings.Count(bundle, pemBeginPrefix)
 
 	rest := []byte(bundle)
 	for n := 1; ; n++ {
@@ -63,6 +66,10 @@ func parseCertificates(bundle string) ([][]byte, error) {
 
 		block, rest = pem.Decode(rest)
 		if block == nil {
+			if decoded := n - 1; decoded < begins {
+				return nil, fmt.Errorf("%d of %d PEM blocks could not be decoded; check for a truncated block or invalid base64", begins-decoded, begins)
+			}
+
 			return ders, nil
 		}
 

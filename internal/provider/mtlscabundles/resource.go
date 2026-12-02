@@ -128,11 +128,15 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	postResp, err := r.PostV2ClustersClusterIDCaBundleWithResponse(ctx, id, management.CABundleUpload{CaBundle: bundle})
-	if serr := util.StatusOK(postResp, err, conflictIsExistingBundle(id), notFoundIsMissingCluster(id)); serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
+	var uncertain error
+	if err := r.submitUpload(ctx, id, bundle); err != nil {
+		var rejected *util.SummaryWithDetailError
+		if errors.As(err, &rejected) {
+			resp.Diagnostics.AddError(rejected.Summary, rejected.Detail)
 
-		return
+			return
+		}
+		uncertain = err
 	}
 
 	tracker := &uploadTracker{
@@ -141,6 +145,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		threshold: config.MTLSCABundleConsistencyThreshold,
 		hadError:  hadError,
 		posted:    time.Now(),
+		uncertain: uncertain,
 	}
 	obs := newObserver(r.ClientWithResponsesInterface, id)
 	if _, werr := poll(ctx, config.MTLSCABundleUploadTimeout, obs.observe, tracker.decide, nil, time.Now); werr != nil {
@@ -167,6 +172,40 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 	plan.ID = types.StringValue(id.String())
 	plan.State = types.StringValue(string(management.CABundleStateUPLOADED))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// submitUpload sends POST. It returns nil when the API accepted the upload,
+// and a *util.SummaryWithDetailError when it rejected it, so nothing was
+// uploaded. Any other error means the upload may have been accepted although
+// POST did not confirm it: the shared HTTP client retries a POST after 5xx,
+// 429, or a network error, so an accepted upload can end in an error or, once
+// it lands, in 409. The upload wait then decides, and Create records the
+// resource as PENDING if it cannot.
+func (r *mtlsCABundleResource) submitUpload(ctx context.Context, id management.ClusterID, bundle string) error {
+	postResp, err := r.PostV2ClustersClusterIDCaBundleWithResponse(ctx, id, management.CABundleUpload{CaBundle: bundle})
+	if err != nil {
+		return err
+	}
+
+	switch postResp.StatusCode() {
+	case http.StatusOK:
+		return nil
+	case http.StatusConflict:
+		// An earlier attempt of this POST may have landed. A different bundle
+		// in place means someone else's; anything else is left to the wait.
+		getResp, gerr := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
+		if gerr == nil && inPlace(getResp.JSON200) && !bundleMatches(getResp.JSON200.CaBundle, bundle) {
+			return existingBundleError(id)
+		}
+
+		return errors.New("POST returned 409 Conflict")
+	default:
+		if serr := util.StatusOK(postResp, nil, notFoundIsMissingCluster(id)); serr != nil {
+			return serr
+		}
+
+		return nil
+	}
 }
 
 // checkNoBundle fails if the workspace group already has a bundle in place,
@@ -314,16 +353,27 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 		tracker.settle = uploadSettle
 	}
 
-	resend := func(ctx context.Context) error {
-		if _, serr := r.deleteBundle(ctx, id); serr != nil {
-			return serr
+	obs := newObserver(r.ClientWithResponsesInterface, id)
+	if _, werr := poll(ctx, config.MTLSCABundleRemovalTimeout, obs.observe, tracker.decide, r.resendDelete(id), time.Now); werr != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the removal of the mTLS CA bundle of cluster %s", id), werr.Error())
+	}
+}
+
+// resendDelete returns the removal wait's resend function. It reports the
+// status code (0 when the request failed) so the wait can stop on 401 and 403.
+func (r *mtlsCABundleResource) resendDelete(id management.ClusterID) func(context.Context) (int, error) {
+	return func(ctx context.Context) (int, error) {
+		delResp, err := r.DeleteV2ClustersClusterIDCaBundleWithResponse(ctx, id)
+		if err != nil {
+			return 0, err
 		}
 
-		return nil
-	}
-	obs := newObserver(r.ClientWithResponsesInterface, id)
-	if _, werr := poll(ctx, config.MTLSCABundleRemovalTimeout, obs.observe, tracker.decide, resend, time.Now); werr != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the removal of the mTLS CA bundle of cluster %s", id), werr.Error())
+		code := delResp.StatusCode()
+		if code == http.StatusNoContent || code == http.StatusNotFound {
+			return code, nil
+		}
+
+		return code, fmt.Errorf("status code %s: %s", http.StatusText(code), util.MaybeBody(delResp))
 	}
 }
 
@@ -376,16 +426,6 @@ func existingBundleError(id management.ClusterID) *util.SummaryWithDetailError {
 		Detail: fmt.Sprintf("The workspace group of cluster %s already has a CA bundle. "+
 			"Clusters in a workspace group share one CA bundle, so it may be managed by a singlestoredb_mtls_ca_bundle for another cluster in the group. "+
 			"To manage it with this resource, import it: terraform import ADDRESS %s", id, id),
-	}
-}
-
-func conflictIsExistingBundle(id management.ClusterID) util.StatusOKOption {
-	return func(code int) (bool, *util.SummaryWithDetailError) {
-		if code == http.StatusConflict {
-			return true, existingBundleError(id)
-		}
-
-		return false, nil
 	}
 }
 

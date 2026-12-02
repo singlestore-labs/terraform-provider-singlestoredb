@@ -86,36 +86,45 @@ func (o *observer) observe(ctx context.Context) observation {
 	}
 
 	obs := observation{status: resp.StatusCode(), bundle: resp.JSON200}
-	if obs.status == http.StatusNotFound {
-		obs.clusterGone = o.clusterGone(ctx)
+	if obs.status != http.StatusNotFound {
+		return obs
 	}
+
+	gone, lookupStatus := o.clusterGone(ctx)
+	if lookupStatus == http.StatusUnauthorized || lookupStatus == http.StatusForbidden {
+		// Report the lookup's authorization failure so the wait stops.
+		return observation{status: lookupStatus}
+	}
+	obs.clusterGone = gone
 
 	return obs
 }
 
 // clusterGone reports whether the cluster is terminated or has been missing
-// for clusterNotFoundGrace. A failed request counts as not gone.
-func (o *observer) clusterGone(ctx context.Context) bool {
+// for clusterNotFoundGrace, and the lookup's status code (0 when the request
+// failed). A failed lookup counts as not gone.
+func (o *observer) clusterGone(ctx context.Context) (bool, int) {
 	resp, err := o.client.GetV2ClustersClusterIDWithResponse(ctx, o.id, &management.GetV2ClustersClusterIDParams{})
 	if err != nil {
-		return false
+		return false, 0
 	}
 
-	if resp.StatusCode() == http.StatusNotFound {
+	code := resp.StatusCode()
+	if code == http.StatusNotFound {
 		now := o.now()
 		if o.clusterMissingSince.IsZero() {
 			o.clusterMissingSince = now
 		}
 
-		return now.Sub(o.clusterMissingSince) >= clusterNotFoundGrace
+		return now.Sub(o.clusterMissingSince) >= clusterNotFoundGrace, code
 	}
 
 	o.clusterMissingSince = time.Time{}
 	if resp.JSON200 == nil {
-		return false
+		return false, code
 	}
 
-	return util.Deref(resp.JSON200.State) == management.ClusterStateTERMINATED || resp.JSON200.TerminatedAt != nil
+	return util.Deref(resp.JSON200.State) == management.ClusterStateTERMINATED || resp.JSON200.TerminatedAt != nil, code
 }
 
 type outcome int
@@ -175,8 +184,12 @@ type uploadTracker struct {
 	// attempt rather than this one.
 	hadError bool
 	// posted is when POST returned.
-	posted  time.Time
-	matches int
+	posted time.Time
+	// uncertain is set when POST did not confirm the upload, for example a
+	// network error after the HTTP client's retries. The upload may still
+	// land, so a missing bundle is tolerated only until uploadSettle.
+	uncertain error
+	matches   int
 }
 
 func (u *uploadTracker) decide(o observation, now time.Time) decision {
@@ -187,7 +200,7 @@ func (u *uploadTracker) decide(o observation, now time.Time) decision {
 	if o.status != http.StatusOK || o.bundle == nil {
 		u.matches = 0
 
-		return u.noBundle(o)
+		return u.noBundle(o, now)
 	}
 
 	if o.bundle.State == management.CABundleStateUPLOADED && bundleMatches(o.bundle.CaBundle, u.want) {
@@ -214,9 +227,15 @@ func (u *uploadTracker) decide(o observation, now time.Time) decision {
 }
 
 // noBundle handles a poll without a CA bundle.
-func (u *uploadTracker) noBundle(o observation) decision {
+func (u *uploadTracker) noBundle(o observation, now time.Time) decision {
 	if o.status == http.StatusNotFound && o.clusterGone {
 		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id))
+	}
+
+	// Not final: the request may have reached the API after all.
+	if o.status == http.StatusNotFound && u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
+		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
+			u.id, u.uncertain, uploadSettle)}
 	}
 
 	// 404 while the upload is in progress; 5xx, 429, and transport errors
@@ -348,7 +367,7 @@ func poll(
 	timeout time.Duration,
 	observe func(context.Context) observation,
 	decide func(observation, time.Time) decision,
-	resend func(context.Context) error,
+	resend func(context.Context) (int, error),
 	now func() time.Time,
 ) (observation, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -370,7 +389,10 @@ func poll(
 		case failed:
 			return last, d.err
 		case resendDelete:
-			last = resendObserved(waitCtx, resend, last)
+			var rerr error
+			if last, rerr = resendObserved(waitCtx, resend, last); rerr != nil {
+				return last, rerr
+			}
 		case keepPolling:
 		}
 
@@ -386,15 +408,21 @@ func poll(
 	return last, fmt.Errorf("timed out after %s; last observed: %s", timeout, last)
 }
 
-// resendObserved sends DELETE again. A failure is recorded as the last
-// observation so a timeout reports it; the removal wait sends DELETE again
-// if the bundle stays in place.
-func resendObserved(ctx context.Context, resend func(context.Context) error, last observation) observation {
-	if err := resend(ctx); err != nil && ctx.Err() == nil {
-		return observation{err: fmt.Errorf("resending DELETE: %w", err)}
+// resendObserved sends DELETE again. resend returns the HTTP status code, or 0
+// when the request failed. 401 and 403 stop the wait. Other failures are
+// recorded as the last observation so a timeout reports them; the removal
+// wait sends DELETE again if the bundle stays in place.
+func resendObserved(ctx context.Context, resend func(context.Context) (int, error), last observation) (observation, error) {
+	code, err := resend(ctx)
+	if d, ok := authDecision(code); ok {
+		return observation{status: code}, fmt.Errorf("resending DELETE: %w", d.err)
 	}
 
-	return last
+	if err != nil && ctx.Err() == nil {
+		return observation{err: fmt.Errorf("resending DELETE: %w", err)}, nil
+	}
+
+	return last, nil
 }
 
 // sleep waits for d and reports whether ctx is still live.
