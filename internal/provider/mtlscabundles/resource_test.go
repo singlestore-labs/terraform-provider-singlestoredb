@@ -1,0 +1,350 @@
+package mtlscabundles_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/resource"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
+	"github.com/singlestore-labs/singlestore-go/management"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/examples"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/testutil"
+	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
+)
+
+const resourceAddress = "singlestoredb_mtls_ca_bundle.this"
+
+var clusterID = uuid.MustParse("3ca3d359-021d-45ed-86cb-38b8d14ac507")
+
+// fakeAPI simulates the asynchronous CA bundle endpoints as probed: an upload
+// lands after landAfter GETs and returns 404 until then, a removal completes
+// after removeAfter GETs and returns the old bundle until then, a DELETE while
+// an upload is in flight is ignored, and a second POST while one is in flight
+// is accepted.
+type fakeAPI struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	bundle   *management.CABundle
+	inFlight *string
+	landIn   int
+	removeIn int
+
+	landAfter   int
+	removeAfter int
+	// uploadFails makes a landing upload report ERROR instead.
+	uploadFails bool
+	// unauthorizedGETs makes the next GETs return 401.
+	unauthorizedGETs int
+	// unauthorizedAfterPost sets unauthorizedGETs on the next POST.
+	unauthorizedAfterPost int
+
+	posts, deletes int
+}
+
+func newFakeAPI(t *testing.T) *fakeAPI {
+	t.Helper()
+
+	return &fakeAPI{t: t, landAfter: 2, removeAfter: 2}
+}
+
+func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclop // One case per endpoint.
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	bundlePath := "/v2/clusters/" + clusterID.String() + "/caBundle"
+	switch {
+	case r.URL.Path == "/v2/clusters/"+clusterID.String() && r.Method == http.MethodGet:
+		writeJSON(w, management.Cluster{ClusterID: &clusterID, Name: "c", State: ptr(management.ClusterStateACTIVE)})
+	case r.URL.Path == bundlePath && r.Method == http.MethodGet:
+		f.get(w)
+	case r.URL.Path == bundlePath && r.Method == http.MethodPost:
+		f.post(w, r)
+	case r.URL.Path == bundlePath && r.Method == http.MethodDelete:
+		f.deletes++
+		if f.bundle != nil && f.bundle.CaBundle != "" && f.inFlight == nil {
+			f.removeIn = f.removeAfter
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		f.t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+
+func (f *fakeAPI) get(w http.ResponseWriter) {
+	if f.unauthorizedGETs > 0 {
+		f.unauthorizedGETs--
+		w.WriteHeader(http.StatusUnauthorized)
+
+		return
+	}
+
+	if f.inFlight != nil {
+		if f.landIn--; f.landIn <= 0 {
+			if f.uploadFails {
+				f.bundle = &management.CABundle{State: management.CABundleStateERROR, ErrorMessage: ptr("invalid certificate")}
+			} else {
+				f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: *f.inFlight}
+			}
+			f.inFlight = nil
+		}
+	}
+
+	if f.removeIn > 0 {
+		if f.removeIn--; f.removeIn == 0 {
+			f.bundle = nil
+		}
+	}
+
+	if f.bundle == nil {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, "cluster (%s) has no CA bundle", clusterID)
+
+		return
+	}
+
+	writeJSON(w, f.bundle)
+}
+
+func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
+	f.posts++
+	body, err := io.ReadAll(r.Body)
+	require.NoError(f.t, err)
+	var upload management.CABundleUpload
+	require.NoError(f.t, json.Unmarshal(body, &upload))
+
+	if f.bundle != nil && f.bundle.CaBundle != "" {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte("the CA bundle you are trying to add already exists"))
+
+		return
+	}
+
+	f.inFlight = &upload.CaBundle
+	f.landIn = f.landAfter
+	f.unauthorizedGETs, f.unauthorizedAfterPost = f.unauthorizedAfterPost, 0
+	writeJSON(w, map[string]string{"clusterID": clusterID.String()})
+}
+
+func (f *fakeAPI) set(fn func(f *fakeAPI)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
+}
+
+func (f *fakeAPI) counts() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.posts, f.deletes
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(testutil.MustJSON(v))
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func startFake(t *testing.T) (*fakeAPI, string) {
+	t.Helper()
+
+	mtlscabundles.ShortenWaits(t)
+	f := newFakeAPI(t)
+	server := httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(server.Close)
+
+	return f, server.URL
+}
+
+func bundleConfig(caBundle string) string {
+	return testutil.UpdatableConfig(examples.MTLSCABundleResource).
+		WithMTLSCABundleResource("this")("cluster_id", cty.StringVal(clusterID.String())).
+		WithMTLSCABundleResource("this")("ca_bundle", cty.StringVal(caBundle)).
+		String()
+}
+
+func unitTest(t *testing.T, url string, steps ...resource.TestStep) {
+	t.Helper()
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{APIServiceURL: url, APIKey: testutil.UnusedAPIKey}, resource.TestCase{Steps: steps})
+}
+
+func TestMTLSCABundleCRUD(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "ca-2")
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config: bundleConfig(ca1),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "id", clusterID.String()),
+				resource.TestCheckResourceAttr(resourceAddress, "cluster_id", clusterID.String()),
+				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+			),
+		},
+		resource.TestStep{
+			ResourceName:      resourceAddress,
+			ImportState:       true,
+			ImportStateVerify: true,
+		},
+		resource.TestStep{
+			// Replacement removes the old bundle before uploading the new one;
+			// otherwise POST would return 409.
+			Config: bundleConfig(ca2),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
+				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+			),
+		},
+	)
+
+	posts, deletes := f.counts()
+	require.Equal(t, 2, posts)
+	require.Equal(t, 2, deletes, "one for the replacement, one for destroy")
+	require.Nil(t, f.bundle, "destroy removed the bundle")
+}
+
+func TestMTLSCABundleExistingBundle(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) {
+		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca1}
+	})
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)already has an mTLS CA bundle.*terraform import`),
+	})
+
+	posts, _ := f.counts()
+	require.Zero(t, posts)
+}
+
+func TestMTLSCABundleUploadErrorIsNotRecorded(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.uploadFails = true })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)uploading the CA bundle for cluster .*failed: invalid certificate`),
+	})
+
+	_, deletes := f.counts()
+	require.Zero(t, deletes, "nothing was recorded, so destroy has nothing to delete")
+}
+
+func TestMTLSCABundleInvalidBundleFailsAtPlan(t *testing.T) {
+	f, url := startFake(t)
+	ca1, key1 := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1 + key1),
+		PlanOnly:    true,
+		ExpectError: regexp.MustCompile(`PEM block 2 is "EC PRIVATE KEY"`),
+	})
+
+	posts, _ := f.counts()
+	require.Zero(t, posts)
+}
+
+func TestMTLSCABundleRemovedOutsideTerraform(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
+		resource.TestStep{
+			PreConfig:          func() { f.set(func(f *fakeAPI) { f.bundle = nil }) },
+			Config:             bundleConfig(ca1),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+		resource.TestStep{
+			// A failed upload leaves ERROR with nothing in place.
+			PreConfig: func() {
+				f.set(func(f *fakeAPI) { f.bundle = &management.CABundle{State: management.CABundleStateERROR} })
+			},
+			Config:             bundleConfig(ca1),
+			PlanOnly:           true,
+			ExpectNonEmptyPlan: true,
+		},
+	)
+}
+
+func TestMTLSCABundleFailedRemovalKeepsResource(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
+		resource.TestStep{
+			PreConfig: func() {
+				f.set(func(f *fakeAPI) {
+					f.bundle = &management.CABundle{State: management.CABundleStateERROR, CaBundle: ca1, ErrorMessage: ptr("removal failed")}
+				})
+			},
+			RefreshState: true,
+			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "ERROR"),
+		},
+		resource.TestStep{
+			PreConfig: func() {
+				f.set(func(f *fakeAPI) { f.bundle.State = management.CABundleStateUPLOADED })
+			},
+			RefreshState: true,
+			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+		},
+	)
+}
+
+// TestMTLSCABundleUnconfirmedUpload covers an upload the wait could not confirm:
+// the resource is stored as PENDING and tainted, Read keeps it while the bundle
+// is absent, and Delete removes the bundle when it lands even though the API
+// ignored the first DELETE.
+func TestMTLSCABundleUnconfirmedUpload(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) {
+		// Enough GETs that the upload lands during the Delete wait, after the
+		// refreshes that precede it.
+		f.landAfter = 8
+		f.unauthorizedAfterPost = 1
+	})
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`(?s)authentication or authorization failure.*recorded the bundle as PENDING`),
+		},
+		resource.TestStep{
+			Config: bundleConfig(ca1),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+				func(s *terraform.State) error {
+					if s.RootModule().Resources[resourceAddress].Primary.Tainted {
+						return fmt.Errorf("%s is still tainted", resourceAddress)
+					}
+
+					return nil
+				},
+			),
+		},
+	)
+
+	posts, deletes := f.counts()
+	require.Equal(t, 2, posts, "the tainted resource is replaced")
+	require.GreaterOrEqual(t, deletes, 3, "the ignored DELETE is resent after the upload lands, plus destroy")
+}
