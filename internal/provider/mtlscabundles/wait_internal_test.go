@@ -455,7 +455,6 @@ func TestObserverClusterGone(t *testing.T) {
 func TestObserverClusterLookupState(t *testing.T) {
 	bundleStatus := http.StatusNotFound
 	clusterStatus := http.StatusNotFound
-	failLookup := false
 	lookups := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -467,19 +466,10 @@ func TestObserverClusterLookupState(t *testing.T) {
 			}
 		case "/v2/clusters/" + testClusterID.String():
 			lookups++
-			if failLookup {
-				// Hijack and close to make the request fail without a status.
-				hj, ok := w.(http.Hijacker)
-				require.True(t, ok)
-				conn, _, err := hj.Hijack()
-				require.NoError(t, err)
-				_ = conn.Close()
-
-				return
-			}
 			w.WriteHeader(clusterStatus)
 		default:
-			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+			// t.Errorf, not require: this runs on the server's goroutine.
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -504,20 +494,20 @@ func TestObserverClusterLookupState(t *testing.T) {
 	bundleStatus = http.StatusNotFound
 	require.False(t, observeAfter(time.Second).clusterGone, "the grace starts over after the cluster was proven to exist")
 
-	// A failed lookup is retried on the next 404 instead of after the interval.
-	// Go's transport may retry the dropped GET, so compare counts, not totals.
-	failLookup = true
-	_ = observeAfter(clusterLookupInterval)
-	afterFirst := lookups
-	_ = observeAfter(time.Second)
-	require.Greater(t, lookups, afterFirst, "the failed lookup is retried within the interval")
+	// 5xx lookups do not restart the grace: a deleted cluster whose lookups
+	// alternate between 404 and 503 is still reported gone.
+	clusterStatus = http.StatusServiceUnavailable
+	require.False(t, observeAfter(clusterLookupInterval).clusterGone)
+	clusterStatus = http.StatusNotFound
+	require.True(t, observeAfter(clusterLookupInterval).clusterGone, "the grace kept running through the 503")
 
-	// A lookup that gets a response is not repeated within the interval.
-	failLookup = false
+	// Lookups are spaced by the interval whatever their outcome.
+	clusterStatus = http.StatusServiceUnavailable
+	_ = observeAfter(clusterLookupInterval)
+	before := lookups
 	_ = observeAfter(time.Second)
-	afterAnswered := lookups
-	_ = observeAfter(time.Second)
-	require.Equal(t, afterAnswered, lookups)
+	require.Equal(t, before, lookups)
+	require.True(t, observeAfter(time.Second).clusterGone, "a failed lookup keeps the last result")
 }
 
 func TestObservationString(t *testing.T) {
@@ -572,17 +562,25 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 	})
 }
 
-// TestUploadTrackerConfirmedUploadKeepsWaiting checks that a confirmed POST
-// is not given up after uploadSettle: a slow upload must not be recorded as
-// PENDING and replaced on the next apply.
-func TestUploadTrackerConfirmedUploadKeepsWaiting(t *testing.T) {
+// TestUploadTrackerConfirmedUpload checks the window for a confirmed POST: a
+// slow upload that lands within uploadSettle succeeds, and one that never
+// lands fails without being final, so Create records it as PENDING.
+func TestUploadTrackerConfirmedUpload(t *testing.T) {
 	start := time.Now()
-	u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
-
-	runSteps(t, u.decide, start, []step{
-		{uploadSettle, noBundle, keepPolling, ""},
-		{2 * uploadSettle, noBundle, keepPolling, ""},
-		{2*uploadSettle + 5*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
-		{2*uploadSettle + 10*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
+	slow := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
+	runSteps(t, slow.decide, start, []step{
+		{3 * time.Minute, noBundle, keepPolling, ""},
+		{3*time.Minute + 5*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), keepPolling, ""},
+		{3*time.Minute + 10*time.Second, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
 	})
+
+	never := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}
+	runSteps(t, never.decide, start, []step{
+		{uploadSettle - time.Second, noBundle, keepPolling, ""},
+		{uploadSettle, noBundle, failed, "accepted the upload for cluster " + testClusterID.String() + ", but no CA bundle appeared within"},
+	})
+
+	var final finalUploadError
+	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start}).decide(noBundle, start.Add(uploadSettle))
+	require.False(t, errors.As(d.err, &final), "a late upload may still land, so Create records it as PENDING")
 }

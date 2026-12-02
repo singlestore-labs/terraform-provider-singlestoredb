@@ -15,10 +15,12 @@ import (
 var (
 	pollInterval = 5 * time.Second
 	// uploadSettle bounds how long an upload can still land after POST returns.
-	// Probed uploads took 15-40 seconds. The API reports no in-progress state:
-	// GET returns 404 until the upload lands, a second POST during that time is
-	// accepted, and a DELETE during that time is a silent no-op.
-	uploadSettle = 2 * time.Minute
+	// Probed uploads took 15-40 seconds; the margin keeps a slow upload from
+	// being given up, recorded as PENDING, and replaced on the next apply. The
+	// API reports no in-progress state: GET returns 404 until the upload lands,
+	// a second POST during that time is accepted, and a DELETE during that
+	// time is a silent no-op.
+	uploadSettle = 5 * time.Minute
 	// clusterNotFoundGrace matches the cluster resource: a cluster that returns
 	// 404 for this long is treated as deleted.
 	clusterNotFoundGrace = time.Minute
@@ -104,18 +106,18 @@ func (o *observer) observe(ctx context.Context) observation {
 	}
 
 	if now := o.now(); o.lastLookup.IsZero() || now.Sub(o.lastLookup) >= clusterLookupInterval {
+		o.lastLookup = now
+
 		gone, lookupStatus := o.clusterGone(ctx)
-		if lookupStatus == http.StatusUnauthorized || lookupStatus == http.StatusForbidden {
+		switch lookupStatus {
+		case http.StatusUnauthorized, http.StatusForbidden:
 			// Report the lookup's authorization failure so the wait stops.
 			return observation{status: lookupStatus}
+		case http.StatusOK, http.StatusNotFound:
+			o.lastGone = gone
+		default:
+			// A failed or transient lookup tells nothing; keep the last result.
 		}
-
-		// A failed lookup is retried on the next 404 instead of waiting
-		// for the interval.
-		if lookupStatus != 0 {
-			o.lastLookup = now
-		}
-		o.lastGone = gone
 	}
 	obs.clusterGone = o.lastGone
 
@@ -124,7 +126,7 @@ func (o *observer) observe(ctx context.Context) observation {
 
 // clusterGone reports whether the cluster is terminated or has been missing
 // for clusterNotFoundGrace, and the lookup's status code (0 when the request
-// failed). A failed lookup counts as not gone.
+// failed). The result is meaningful only for 200 and 404.
 func (o *observer) clusterGone(ctx context.Context) (bool, int) {
 	resp, err := o.client.GetV2ClustersClusterIDWithResponse(ctx, o.id, &management.GetV2ClustersClusterIDParams{})
 	if err != nil {
@@ -132,19 +134,21 @@ func (o *observer) clusterGone(ctx context.Context) (bool, int) {
 	}
 
 	code := resp.StatusCode()
-	if code == http.StatusNotFound {
+	switch {
+	case code == http.StatusNotFound:
 		now := o.now()
 		if o.clusterMissingSince.IsZero() {
 			o.clusterMissingSince = now
 		}
 
 		return now.Sub(o.clusterMissingSince) >= clusterNotFoundGrace, code
+	case code != http.StatusOK || resp.JSON200 == nil:
+		// 5xx, 429, or an unreadable body neither confirms nor refutes the
+		// deletion, so the not-found grace keeps running.
+		return false, code
 	}
 
 	o.clusterMissingSince = time.Time{}
-	if resp.JSON200 == nil {
-		return false, code
-	}
 
 	return util.Deref(resp.JSON200.State) == management.ClusterStateTERMINATED || resp.JSON200.TerminatedAt != nil, code
 }
@@ -208,9 +212,8 @@ type uploadTracker struct {
 	// posted is when POST returned.
 	posted time.Time
 	// uncertain is set when POST did not confirm the upload, for example a
-	// network error after the HTTP client's retries. The upload may never
-	// have reached the API, so a missing bundle is tolerated only until
-	// uploadSettle.
+	// network error after the HTTP client's retries. It is reported if no
+	// bundle appears within uploadSettle.
 	uncertain error
 	matches   int
 }
@@ -255,13 +258,15 @@ func (u *uploadTracker) noBundle(o observation, now time.Time) decision {
 		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id))
 	}
 
-	// An unconfirmed POST gives up once its upload would have landed. Not
-	// final: it may still land, so Create records the resource as PENDING.
-	// A confirmed POST waits for the full timeout: giving up early on a slow
-	// upload would replace it on the next apply and interrupt mTLS logins.
-	if o.status == http.StatusNotFound && u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
-		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
-			u.id, u.uncertain, uploadSettle)}
+	// Give up once the upload would have landed. Not final: it may still
+	// land, so Create records the resource as PENDING.
+	if o.status == http.StatusNotFound && now.Sub(u.posted) >= uploadSettle {
+		if u.uncertain != nil {
+			return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s",
+				u.id, u.uncertain, uploadSettle)}
+		}
+
+		return decision{outcome: failed, err: fmt.Errorf("the API accepted the upload for cluster %s, but no CA bundle appeared within %s", u.id, uploadSettle)}
 	}
 
 	// 404 while the upload is in progress; 5xx, 429, and transport errors

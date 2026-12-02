@@ -359,9 +359,11 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 
 		return
 	}
-	// DELETE returns 404 only for a missing or terminated cluster, so no
-	// upload, not even a PENDING one, can land.
-	if gone {
+	// DELETE returns 404 for a missing or terminated cluster. For a PENDING
+	// resource the removal wait still runs: if the 404 was transient, an
+	// upload may land, and the wait confirms a deleted cluster with the
+	// not-found grace. This rare path favors safety over a faster destroy.
+	if gone && state.State.ValueString() != statePending {
 		return
 	}
 
