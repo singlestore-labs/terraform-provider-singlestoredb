@@ -18,8 +18,12 @@ var (
 	// Probed uploads took 15-40 seconds, and removals about 25 seconds. The API
 	// reports no in-progress state: GET returns 404 until the upload lands, a
 	// second POST during that time is accepted, and a DELETE during that time
-	// is a silent no-op. A confirmed POST is not bound by it (see noBundle).
+	// is a silent no-op. An unconfirmed POST gives up after it, and the
+	// removal of an unconfirmed (PENDING) upload waits it out. A confirmed
+	// POST is not bound by it (see uploadTracker.decide).
 	uploadSettle = 2 * time.Minute
+	// absenceTimeout bounds how long Read spends confirming that a bundle is gone.
+	absenceTimeout = time.Minute
 	// clusterNotFoundGrace matches the cluster resource: a cluster that returns
 	// 404 for this long is treated as deleted.
 	clusterNotFoundGrace = time.Minute
@@ -162,10 +166,9 @@ const (
 	keepPolling outcome = iota
 	succeeded
 	failed
-	// resendDelete means a bundle appeared after the removal looked complete:
-	// an upload that was in flight landed after the DELETE, which the API
-	// silently ignored.
-	resendDelete
+	// sendDelete asks poll to send DELETE: the expected bundle is in place,
+	// and no DELETE is outstanding for it.
+	sendDelete
 )
 
 type decision struct {
@@ -174,8 +177,8 @@ type decision struct {
 }
 
 // finalUploadError marks an upload that did not land and will not: it failed,
-// another upload replaced it, or the cluster is gone. Create does not record
-// the resource, because nothing it uploaded is in place.
+// or the cluster is gone. Create does not record the resource, because
+// nothing it uploaded is in place.
 type finalUploadError struct{ err error }
 
 func (e finalUploadError) Error() string { return e.err.Error() }
@@ -201,6 +204,12 @@ func bundleMatches(got, want string) bool {
 	return got == want || sameCertificates(got, want)
 }
 
+// absent reports a readable observation with nothing in place: 404, or an
+// empty bundle, which a failed upload leaves behind with ERROR.
+func absent(o observation) bool {
+	return o.status == http.StatusNotFound || (o.bundle != nil && o.bundle.CaBundle == "")
+}
+
 // uploadTracker decides when an upload is complete. The API reports no
 // in-progress state, so success means the uploaded bundle is returned for
 // threshold consecutive polls.
@@ -215,9 +224,7 @@ type uploadTracker struct {
 	// posted is when POST returned.
 	posted time.Time
 	// uncertain is set when POST did not confirm the upload, for example a
-	// network error after the HTTP client's retries. The upload may never
-	// have reached the API, so a missing bundle is tolerated only until
-	// uploadSettle.
+	// network error after the HTTP client's retries.
 	uncertain error
 	matches   int
 }
@@ -227,13 +234,11 @@ func (u *uploadTracker) decide(o observation, now time.Time) decision {
 		return d
 	}
 
-	if o.status != http.StatusOK || o.bundle == nil {
-		u.matches = 0
-
-		return u.noBundle(o, now)
+	if d, ok := u.final(o); ok {
+		return d
 	}
 
-	if o.bundle.State == management.CABundleStateUPLOADED && bundleMatches(o.bundle.CaBundle, u.want) {
+	if b := o.bundle; b != nil && b.State == management.CABundleStateUPLOADED && bundleMatches(b.CaBundle, u.want) {
 		u.matches++
 		if u.matches >= u.threshold {
 			return decision{outcome: succeeded}
@@ -241,86 +246,61 @@ func (u *uploadTracker) decide(o observation, now time.Time) decision {
 
 		return decision{outcome: keepPolling}
 	}
-
 	u.matches = 0
-	settled := now.Sub(u.posted) >= uploadSettle
 
-	switch o.bundle.State {
-	case management.CABundleStateUPLOADED:
-		return u.otherBundle(settled)
-	case management.CABundleStateERROR:
-		return u.uploadError(util.Deref(o.bundle.ErrorMessage), settled)
-	case management.CABundleStatePENDING:
+	// Anything else can still turn into this upload: 404 until it lands,
+	// another upload accepted just before it, ERROR from an earlier attempt,
+	// or a transient failure. A confirmed POST waits for the full upload
+	// timeout, because giving up on a slow upload would replace it on the
+	// next apply. An unconfirmed POST may never have reached the API, so it
+	// gives up once it would have landed. Neither is final: the upload may
+	// still land, so Create records the resource as PENDING.
+	if u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
+		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), "+
+			"and the uploaded CA bundle did not appear within %s; last observed: %s", u.id, u.uncertain, uploadSettle, o)}
 	}
 
 	return decision{outcome: keepPolling}
 }
 
-// noBundle handles a poll without a CA bundle.
-func (u *uploadTracker) noBundle(o observation, now time.Time) decision {
+// final reports an upload that will not land: the cluster is gone, or the
+// upload reported ERROR, which an earlier attempt cannot explain.
+func (u *uploadTracker) final(o observation) (decision, bool) {
 	if o.status == http.StatusNotFound && o.clusterGone {
-		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id))
+		return finalUpload(fmt.Errorf("cluster %s was deleted or terminated", u.id)), true
 	}
 
-	// An unconfirmed POST gives up once its upload would have landed: it may
-	// never have reached the API. Not final: it may still land, so Create
-	// records the resource as PENDING. A confirmed POST waits for the full
-	// upload timeout, because giving up on a slow upload would replace it on
-	// the next apply and interrupt mTLS logins.
-	if o.status == http.StatusNotFound && u.uncertain != nil && now.Sub(u.posted) >= uploadSettle {
-		return decision{outcome: failed, err: fmt.Errorf("the upload request for cluster %s did not complete (%w), and no CA bundle appeared within %s; last observed: %s",
-			u.id, u.uncertain, uploadSettle, o)}
-	}
-
-	// 404 while the upload is in progress; 5xx, 429, and transport errors
-	// are transient.
-	return decision{outcome: keepPolling}
-}
-
-// otherBundle handles a different bundle in place. Another upload accepted
-// just before this one can land first, so it fails only once this upload
-// would have landed.
-func (u *uploadTracker) otherBundle(settled bool) decision {
-	if !settled {
-		return decision{outcome: keepPolling}
-	}
-
-	return finalUpload(fmt.Errorf(
-		"a different CA bundle is in place for the workspace group of cluster %s: another upload replaced this one. "+
-			"Find the configuration or user that uploaded it; to manage it with Terraform, import it with terraform import ADDRESS %s",
-		u.id, u.id))
-}
-
-func (u *uploadTracker) uploadError(msg string, settled bool) decision {
-	if !u.hadError {
+	if b := o.bundle; b != nil && b.State == management.CABundleStateERROR && !u.hadError {
 		return finalUpload(fmt.Errorf("uploading the CA bundle for cluster %s failed: %s. "+
-			"Fix the bundle and run terraform apply again", u.id, msg))
+			"Fix the bundle and run terraform apply again", u.id, util.Deref(b.ErrorMessage))), true
 	}
 
-	if settled {
-		return decision{outcome: failed, err: fmt.Errorf("the CA bundle of cluster %s still reports ERROR %s after the upload: %s. "+
-			"The error may be from an upload before this one. Run terraform apply again to retry", u.id, uploadSettle, msg)}
-	}
-
-	return decision{outcome: keepPolling}
+	return decision{}, false
 }
 
-// removalTracker decides when a removal is complete: no bundle for threshold
-// consecutive polls. When an upload may still be in flight, the absence must
-// also last uploadSettle, and a bundle that appears gets another DELETE.
+// removalTracker decides when a removal is complete: nothing in place for
+// threshold consecutive readable polls, and not before settleUntil. DELETE
+// removes whatever bundle the group has, so the tracker asks for one only
+// while the expected bundle is in place, and stops if another one is.
 type removalTracker struct {
 	id        management.ClusterID
+	want      string
 	threshold int
-	// settle is how long the bundle must stay absent; 0 unless an upload may
-	// be in flight.
-	settle time.Duration
-	// hadError is set when GET reported ERROR with a bundle in place before
-	// the DELETE, so a later ERROR may describe the earlier removal.
-	hadError bool
-	// deleted is when DELETE returned.
-	deleted   time.Time
-	goneCount int
-	goneSince time.Time
+	// settleUntil is when every upload accepted before the removal started
+	// has landed. It is zero unless the upload is unconfirmed (PENDING), and
+	// it does not move, so it covers any number of late uploads.
+	settleUntil time.Time
+	// deleteSent is set from a DELETE until the bundle is next absent. The
+	// API returns the bundle until the removal completes, and ignores a
+	// DELETE while an upload is in progress; that upload then appears after
+	// an absence and gets a new DELETE.
+	deleteSent bool
+	// sentAt is when the last DELETE was sent, and errorBefore whether the
+	// bundle reported ERROR then, so a later ERROR may describe an earlier
+	// failed removal.
+	sentAt      time.Time
+	errorBefore bool
+	absentCount int
 }
 
 func (r *removalTracker) decide(o observation, now time.Time) decision {
@@ -328,69 +308,59 @@ func (r *removalTracker) decide(o observation, now time.Time) decision {
 		return d
 	}
 
-	switch {
-	case o.status == http.StatusNotFound && o.clusterGone:
+	if o.status == http.StatusNotFound && o.clusterGone {
 		return decision{outcome: succeeded}
-	case o.status == http.StatusNotFound:
+	}
+
+	if absent(o) {
 		return r.gone(now)
-	case o.status != http.StatusOK || o.bundle == nil:
-		// 5xx, 429, and transport errors are transient. They neither confirm
-		// nor contradict the removal.
+	}
+
+	// Only consecutive readable absences count: anything else starts over.
+	r.absentCount = 0
+	b := o.bundle
+
+	switch {
+	case !inPlace(b):
+		// 5xx, 429, transport errors, and unreadable responses neither
+		// confirm nor contradict the removal.
 		return decision{outcome: keepPolling}
-	case o.bundle.State != management.CABundleStateERROR:
-		return r.present(now)
-	case inPlace(o.bundle):
-		return r.removalError(o, now)
-	default:
-		// A failed upload leaves ERROR with no bundle in place, and the API
-		// keeps reporting it until a new upload completes.
-		return r.gone(now)
-	}
-}
+	case !bundleMatches(b.CaBundle, r.want):
+		return decision{outcome: failed, err: conflictError(r.id)}
+	case !r.deleteSent:
+		r.deleteSent, r.sentAt, r.errorBefore = true, now, b.State == management.CABundleStateERROR
 
-// present handles a bundle that is still, or again, in place.
-func (r *removalTracker) present(now time.Time) decision {
-	// A bundle after an absence is an upload that landed after the DELETE. A
-	// bundle still in place long after the DELETE means it was lost, for
-	// example because the resent DELETE failed. Removals took about 25 seconds.
-	if r.goneCount > 0 || now.Sub(r.deleted) >= uploadSettle {
-		if r.goneCount > 0 {
-			// The in-flight upload has landed; once this DELETE removes it,
-			// nothing else can land, so its absence needs no settle window.
-			r.settle = 0
-		}
-		r.goneCount = 0
-		r.deleted = now
-
-		return decision{outcome: resendDelete}
+		return decision{outcome: sendDelete}
+	case b.State == management.CABundleStateERROR:
+		return r.removalError(util.Deref(b.ErrorMessage), now)
 	}
 
-	// The removal is still in progress: the old bundle is returned until it completes.
+	// The removal is in progress: the bundle is returned until it completes.
 	return decision{outcome: keepPolling}
 }
 
 func (r *removalTracker) gone(now time.Time) decision {
-	if r.goneCount == 0 {
-		r.goneSince = now
-	}
-	r.goneCount++
-
-	if r.goneCount >= r.threshold && now.Sub(r.goneSince) >= r.settle {
+	r.deleteSent = false
+	r.absentCount++
+	if r.absentCount >= r.threshold && !now.Before(r.settleUntil) {
 		return decision{outcome: succeeded}
 	}
 
 	return decision{outcome: keepPolling}
 }
 
-func (r *removalTracker) removalError(o observation, now time.Time) decision {
-	r.goneCount = 0
-	msg := util.Deref(o.bundle.ErrorMessage)
-	if !r.hadError {
+// deleteFailed lets the next reading of the bundle send DELETE again.
+func (r *removalTracker) deleteFailed() {
+	r.deleteSent = false
+}
+
+func (r *removalTracker) removalError(msg string, now time.Time) decision {
+	if !r.errorBefore {
 		return decision{outcome: failed, err: fmt.Errorf("removing the CA bundle of cluster %s failed: %s. "+
 			"The bundle is still in place; run terraform destroy or terraform apply again to retry", r.id, msg)}
 	}
 
-	if now.Sub(r.deleted) >= uploadSettle {
+	if now.Sub(r.sentAt) >= uploadSettle {
 		return decision{outcome: failed, err: fmt.Errorf("the CA bundle of cluster %s still reports ERROR %s after the removal: %s. "+
 			"The error may be from a removal before this one. Run terraform destroy or terraform apply again to retry", r.id, uploadSettle, msg)}
 	}
@@ -398,15 +368,53 @@ func (r *removalTracker) removalError(o observation, now time.Time) decision {
 	return decision{outcome: keepPolling}
 }
 
-// poll observes until decide succeeds or fails, or timeout elapses. resend is
-// called on resendDelete. It returns the last completed observation. now is
+// absenceTracker confirms an absence Read saw: it succeeds once nothing has
+// been in place for threshold consecutive readable polls, or as soon as a
+// bundle is in place again. The caller tells them apart by the observation.
+type absenceTracker struct {
+	threshold   int
+	absentCount int
+}
+
+func (a *absenceTracker) decide(o observation, _ time.Time) decision {
+	if d, ok := authDecision(o.status); ok {
+		return d
+	}
+
+	switch {
+	case o.status == http.StatusNotFound && o.clusterGone, inPlace(o.bundle):
+		return decision{outcome: succeeded}
+	case absent(o):
+		a.absentCount++
+		if a.absentCount >= a.threshold {
+			return decision{outcome: succeeded}
+		}
+	default:
+		a.absentCount = 0
+	}
+
+	return decision{outcome: keepPolling}
+}
+
+func conflictError(id management.ClusterID) error {
+	return fmt.Errorf("a different CA bundle is in place for the workspace group of cluster %s, so Terraform did not remove it: "+
+		"DELETE removes whatever bundle the group has. %s", id, conflictRemedy(id))
+}
+
+func conflictRemedy(id management.ClusterID) string {
+	return fmt.Sprintf("If another configuration manages that bundle, remove this resource from state with terraform state rm ADDRESS; "+
+		"to manage it here instead, then import it with terraform import ADDRESS %s", id)
+}
+
+// poll observes until decide succeeds or fails, or timeout elapses. send is
+// called on sendDelete. It returns the last completed observation. now is
 // passed to decide; the timeout uses the real clock.
 func poll(
 	ctx context.Context,
 	timeout time.Duration,
 	observe func(context.Context) observation,
 	decide func(observation, time.Time) decision,
-	resend func(context.Context) (int, error),
+	send func(context.Context) (int, error),
 	now func() time.Time,
 ) (observation, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -427,10 +435,10 @@ func poll(
 			return last, nil
 		case failed:
 			return last, d.err
-		case resendDelete:
-			var rerr error
-			if last, rerr = resendObserved(waitCtx, resend, last); rerr != nil {
-				return last, rerr
+		case sendDelete:
+			var serr error
+			if last, serr = sendObserved(waitCtx, send, last); serr != nil {
+				return last, serr
 			}
 		case keepPolling:
 		}
@@ -447,18 +455,18 @@ func poll(
 	return last, fmt.Errorf("timed out after %s; last observed: %s", timeout, last)
 }
 
-// resendObserved sends DELETE again. resend returns the HTTP status code, or 0
-// when the request failed. 401 and 403 stop the wait. Other failures are
-// recorded as the last observation so a timeout reports them; the removal
-// wait sends DELETE again if the bundle stays in place.
-func resendObserved(ctx context.Context, resend func(context.Context) (int, error), last observation) (observation, error) {
-	code, err := resend(ctx)
+// sendObserved sends DELETE. send returns the HTTP status code, or 0 when the
+// request failed. 401 and 403 stop the wait. Other failures are recorded as
+// the last observation so a timeout reports them; the removal wait sends
+// DELETE again on its next reading of the bundle.
+func sendObserved(ctx context.Context, send func(context.Context) (int, error), last observation) (observation, error) {
+	code, err := send(ctx)
 	if d, ok := authDecision(code); ok {
-		return observation{status: code}, fmt.Errorf("resending DELETE: %w", d.err)
+		return observation{status: code}, fmt.Errorf("sending DELETE: %w", d.err)
 	}
 
 	if err != nil && ctx.Err() == nil {
-		return observation{err: fmt.Errorf("resending DELETE: %w", err)}, nil
+		return observation{err: fmt.Errorf("sending DELETE: %w", err)}, nil
 	}
 
 	return last, nil

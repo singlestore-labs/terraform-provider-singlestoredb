@@ -53,7 +53,7 @@ func (r *mtlsCABundleResource) Metadata(_ context.Context, req resource.Metadata
 func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Manage the CA bundle that a SingleStoreDB cluster uses to verify client certificates for mutual TLS (mTLS) connections. " +
-			"Clusters in the same workspace group share one CA bundle, so manage it with one resource per workspace group. " +
+			"Clusters in a workspace group share one CA bundle. Declare this resource only once for the group, in one Terraform state, using any member cluster's ID. The provider does not enforce exclusive ownership. " +
 			"Changing any argument removes the bundle and uploads the new one, so mTLS connections that need it fail in between. " +
 			"This is not the SingleStore server CA bundle that clients use to verify the server.",
 		Attributes: map[string]schema.Attribute{
@@ -87,15 +87,11 @@ func (r *mtlsCABundleResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"state": schema.StringAttribute{
 				Computed: true,
-				// Every argument forces replacement, and a replacement is planned
-				// as a create without prior state, so a stale value cannot leak.
-				// Without this, keepEquivalentState keeping an equivalent stored
-				// argument would plan an update with nothing to do.
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
+					replaceIfPending{},
 				},
 				MarkdownDescription: "The state of the CA bundle: `UPLOADED` when it is in place, or `ERROR` when its removal failed and it is still in place. " +
-					"`PENDING` means Terraform could not confirm the upload; the resource is then replaced on the next apply.",
+					"`PENDING` means Terraform could not confirm the upload; the resource is then replaced on the next apply unless the upload has landed.",
 			},
 		},
 	}
@@ -158,30 +154,39 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		uncertain: uncertain,
 	}
 	obs := newObserver(r.ClientWithResponsesInterface, id)
-	if _, werr := poll(ctx, config.MTLSCABundleUploadTimeout, obs.observe, tracker.decide, nil, time.Now); werr != nil {
-		summary := fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id)
-		var final finalUploadError
-		if errors.As(werr, &final) {
-			resp.Diagnostics.AddError(summary, werr.Error())
-
-			return
-		}
-
-		// The upload may still land. Record the resource so Terraform taints it
-		// and the next apply removes it before uploading again; leaving it out
-		// of state would make the next create fail with 409.
-		plan.ID = types.StringValue(id.String())
-		plan.State = types.StringValue(statePending)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-		resp.Diagnostics.AddError(summary, werr.Error()+
-			". Terraform recorded the bundle as PENDING; the next apply removes it and uploads it again.")
+	last, werr := poll(ctx, config.MTLSCABundleUploadTimeout, obs.observe, tracker.decide, nil, time.Now)
+	plan.ID = types.StringValue(id.String())
+	plan.State = types.StringValue(string(management.CABundleStateUPLOADED))
+	if werr != nil {
+		recordFailedUpload(ctx, resp, plan, werr, last)
 
 		return
 	}
 
-	plan.ID = types.StringValue(id.String())
-	plan.State = types.StringValue(string(management.CABundleStateUPLOADED))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// recordFailedUpload reports a failed upload wait. An upload that may still
+// land is recorded as PENDING with the intended bundle, so Terraform taints
+// it and the next apply removes it before uploading again; leaving it out of
+// state would make the next create fail with 409. Delete removes only this
+// bundle, so recording it is safe even if another one is in place.
+func recordFailedUpload(ctx context.Context, resp *resource.CreateResponse, plan mtlsCABundleResourceModel, werr error, last observation) {
+	summary := fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", plan.ID.ValueString())
+	var final finalUploadError
+	if errors.As(werr, &final) {
+		resp.Diagnostics.AddError(summary, werr.Error())
+
+		return
+	}
+
+	detail := werr.Error() + ". Terraform recorded the bundle as PENDING; the next apply removes it if it lands and uploads it again."
+	if inPlace(last.bundle) && !bundleMatches(last.bundle.CaBundle, plan.CABundle.ValueString()) {
+		detail += " A different CA bundle is in place; Terraform does not remove it."
+	}
+	plan.State = types.StringValue(statePending)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	resp.Diagnostics.AddError(summary, detail)
 }
 
 // submitUpload sends POST. It returns nil when the API accepted the upload,
@@ -223,25 +228,33 @@ func (r *mtlsCABundleResource) submitUpload(ctx context.Context, id management.C
 // earlier upload has landed. It reports whether GET returned ERROR, which
 // the upload wait needs to tell an earlier failure from this one.
 func (r *mtlsCABundleResource) checkNoBundle(ctx context.Context, id management.ClusterID) (bool, *util.SummaryWithDetailError) {
-	getResp, err := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if serr := util.StatusOK(getResp, err, util.ReturnNilOnNotFound); serr != nil {
+	// 404 means no bundle, or no cluster; POST reports the latter.
+	o, serr := r.getBundle(ctx, id)
+	if serr != nil {
 		return false, serr
 	}
 
-	// 404 means no bundle, or no cluster; POST reports the latter.
-	if getResp.StatusCode() == http.StatusNotFound {
-		return false, nil
-	}
-
-	if getResp.JSON200 == nil {
-		return false, unreadableResponse(id, getResp.HTTPResponse)
-	}
-
-	if inPlace(getResp.JSON200) {
+	if inPlace(o.bundle) {
 		return false, existingBundleError(id)
 	}
 
-	return getResp.JSON200.State == management.CABundleStateERROR, nil
+	return o.bundle != nil && o.bundle.State == management.CABundleStateERROR, nil
+}
+
+// getBundle reads the bundle once: 200 with a JSON body, or 404. Anything
+// else is an error.
+func (r *mtlsCABundleResource) getBundle(ctx context.Context, id management.ClusterID) (observation, *util.SummaryWithDetailError) {
+	getResp, err := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
+	if serr := util.StatusOK(getResp, err, util.ReturnNilOnNotFound); serr != nil {
+		return observation{}, serr
+	}
+
+	o := observation{status: getResp.StatusCode(), bundle: getResp.JSON200}
+	if o.status == http.StatusOK && o.bundle == nil {
+		return o, unreadableResponse(id, getResp.HTTPResponse)
+	}
+
+	return o, nil
 }
 
 func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -258,42 +271,80 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	getResp, err := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if serr := util.StatusOK(getResp, err, util.ReturnNilOnNotFound); serr != nil {
+	o, serr := r.getBundle(ctx, id)
+	if serr != nil {
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
 
-	var bundle *management.CABundle
-	if getResp.StatusCode() == http.StatusOK {
-		if getResp.JSON200 == nil {
-			serr := unreadableResponse(id, getResp.HTTPResponse)
-			resp.Diagnostics.AddError(serr.Summary, serr.Detail)
-
+	imported := state.CABundle.IsNull()
+	if !inPlace(o.bundle) {
+		var found bool
+		if o, found = r.readAbsent(ctx, resp, state, id); !found {
 			return
 		}
-		bundle = getResp.JSON200
 	}
 
-	if !inPlace(bundle) {
-		// Create could not confirm this upload, and it may still land. Keep
-		// the resource so Delete runs before the replacement is created, but
-		// clear ca_bundle so the plan replaces it even if it was untainted.
-		if state.State.ValueString() == statePending {
-			state.CABundle = types.StringNull()
-			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-
-			return
-		}
-
-		// Removed outside Terraform, a failed upload, or the cluster is gone.
-		resp.State.RemoveResource(ctx)
+	if !imported && !bundleMatches(o.bundle.CaBundle, state.CABundle.ValueString()) {
+		// Keep the expected bundle in state rather than adopting another
+		// upload: replacing it would delete someone else's bundle, and
+		// Delete refuses to.
+		resp.Diagnostics.AddWarning("A different mTLS CA bundle is in place", fmt.Sprintf(
+			"A different CA bundle is in place for the workspace group of cluster %s. Terraform keeps the bundle it uploaded in state "+
+				"and does not remove the other one, so destroying or replacing this resource fails. %s", id, conflictRemedy(id)))
 
 		return
 	}
 
-	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, *bundle))...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, *o.bundle))...)
+}
+
+// readAbsent handles a read with nothing in place. It reports whether a
+// bundle is in place after all, with the observation that shows it.
+func (r *mtlsCABundleResource) readAbsent(
+	ctx context.Context, resp *resource.ReadResponse, state mtlsCABundleResourceModel, id management.ClusterID,
+) (observation, bool) {
+	switch {
+	case state.State.ValueString() == statePending:
+		// Create could not confirm this upload, and it may still land, so an
+		// absence proves nothing. The state attribute plans the replacement,
+		// and Delete waits for a late upload first.
+		return observation{}, false
+	case state.CABundle.IsNull():
+		// Import of a group with no bundle.
+		resp.State.RemoveResource(ctx)
+
+		return observation{}, false
+	}
+
+	// Removed outside Terraform, a failed upload, or the cluster is gone. A
+	// single 404 can be transient, so confirm it before dropping the
+	// resource, which would upload the bundle again.
+	o, err := r.confirmAbsence(ctx, id)
+	if err != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Failed to read the mTLS CA bundle of cluster %s", id), err.Error())
+
+		return o, false
+	}
+
+	if !inPlace(o.bundle) {
+		resp.State.RemoveResource(ctx)
+
+		return o, false
+	}
+
+	return o, true
+}
+
+// confirmAbsence polls until nothing has been in place for several
+// consecutive polls, or a bundle is in place again, and returns the last
+// observation.
+func (r *mtlsCABundleResource) confirmAbsence(ctx context.Context, id management.ClusterID) (observation, error) {
+	tracker := &absenceTracker{threshold: config.MTLSCABundleConsistencyThreshold}
+	obs := newObserver(r.ClientWithResponsesInterface, id)
+
+	return poll(ctx, absenceTimeout, obs.observe, tracker.decide, nil, time.Now)
 }
 
 // refreshedModel copies the API bundle into state. It keeps the stored
@@ -346,84 +397,47 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	hadError, serr := r.hadRemovalError(ctx, id)
-	if serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
-
-		return
-	}
-
-	gone, serr := r.deleteBundle(ctx, id)
-	if serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
-
-		return
-	}
-	// DELETE returns 404 for a missing or terminated cluster. For a PENDING
-	// resource the removal wait still runs: if the 404 was transient, an
-	// upload may land, and the wait confirms a deleted cluster with the
-	// not-found grace. This rare path favors safety over a faster destroy.
-	if gone && state.State.ValueString() != statePending {
-		return
-	}
-
 	tracker := &removalTracker{
 		id:        id,
+		want:      state.CABundle.ValueString(),
 		threshold: config.MTLSCABundleConsistencyThreshold,
-		hadError:  hadError,
-		deleted:   time.Now(),
 	}
 	if state.State.ValueString() == statePending {
-		// The API ignores a DELETE while an upload is in progress, and GET
-		// returns 404 until it lands. Wait long enough for it to land.
-		tracker.settle = uploadSettle
+		// The upload may still land: GET returns 404 until it does, and the
+		// API ignores a DELETE until then. Wait long enough for it to land.
+		tracker.settleUntil = time.Now().Add(uploadSettle)
+	}
+
+	send := func(ctx context.Context) (int, error) {
+		code, err := r.sendDelete(ctx, id)
+		if err != nil {
+			tracker.deleteFailed()
+		}
+
+		return code, err
 	}
 
 	obs := newObserver(r.ClientWithResponsesInterface, id)
-	if _, werr := poll(ctx, config.MTLSCABundleRemovalTimeout, obs.observe, tracker.decide, r.resendDelete(id), time.Now); werr != nil {
-		resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the removal of the mTLS CA bundle of cluster %s", id), werr.Error())
+	if _, werr := poll(ctx, config.MTLSCABundleRemovalTimeout, obs.observe, tracker.decide, send, time.Now); werr != nil {
+		resp.Diagnostics.AddError(fmt.Sprintf("Failed to remove the mTLS CA bundle of cluster %s", id), werr.Error())
 	}
 }
 
-// resendDelete returns the removal wait's resend function. It reports the
-// status code (0 when the request failed) so the wait can stop on 401 and 403.
-func (r *mtlsCABundleResource) resendDelete(id management.ClusterID) func(context.Context) (int, error) {
-	return func(ctx context.Context) (int, error) {
-		delResp, err := r.DeleteV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-		if err != nil {
-			return 0, err
-		}
-
-		code := delResp.StatusCode()
-		if code == http.StatusNoContent || code == http.StatusNotFound {
-			return code, nil
-		}
-
-		return code, fmt.Errorf("status code %s: %s", http.StatusText(code), util.MaybeBody(delResp))
-	}
-}
-
-// hadRemovalError reports ERROR with the bundle in place, an earlier failed
-// removal, so the removal wait does not mistake it for this one.
-func (r *mtlsCABundleResource) hadRemovalError(ctx context.Context, id management.ClusterID) (bool, *util.SummaryWithDetailError) {
-	getResp, err := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if serr := util.StatusOK(getResp, err, util.ReturnNilOnNotFound); serr != nil {
-		return false, serr
-	}
-
-	b := getResp.JSON200
-
-	return b != nil && b.State == management.CABundleStateERROR && inPlace(b), nil
-}
-
-// deleteBundle sends DELETE and reports whether the cluster is gone (404).
-func (r *mtlsCABundleResource) deleteBundle(ctx context.Context, id management.ClusterID) (bool, *util.SummaryWithDetailError) {
+// sendDelete sends DELETE and reports the status code (0 when the request
+// failed) so the wait can stop on 401 and 403. 404 means a missing or
+// terminated cluster; the wait's next GET tells.
+func (r *mtlsCABundleResource) sendDelete(ctx context.Context, id management.ClusterID) (int, error) {
 	delResp, err := r.DeleteV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if serr := util.StatusOK(delResp, err, util.ReturnNilOnNotFound, noContentIsOK); serr != nil {
-		return false, serr
+	if err != nil {
+		return 0, err
 	}
 
-	return delResp.StatusCode() == http.StatusNotFound, nil
+	code := delResp.StatusCode()
+	if code == http.StatusNoContent {
+		return code, nil
+	}
+
+	return code, fmt.Errorf("status code %s: %s", http.StatusText(code), util.MaybeBody(delResp))
 }
 
 func (r *mtlsCABundleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
@@ -440,10 +454,6 @@ func parseClusterID(value string) (uuid.UUID, *util.SummaryWithDetailError) {
 	}
 
 	return id, nil
-}
-
-func noContentIsOK(code int) (bool, *util.SummaryWithDetailError) {
-	return code == http.StatusNoContent, nil
 }
 
 func existingBundleError(id management.ClusterID) *util.SummaryWithDetailError {

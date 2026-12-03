@@ -10,7 +10,7 @@ variable "cluster_id" {
   default     = "01ede7ad-6e5e-43f2-80e6-f1139aebc47a"
 }
 
-// Clusters in the same workspace group share one CA bundle; manage it with one resource per group.
+// Declare this resource once for the group. Other clusters in the group use it automatically.
 resource "singlestoredb_mtls_ca_bundle" "this" {
   cluster_id = var.cluster_id
   ca_bundle  = file("${path.module}/client-ca.pem") // The CA certificates that issued your client certificates.

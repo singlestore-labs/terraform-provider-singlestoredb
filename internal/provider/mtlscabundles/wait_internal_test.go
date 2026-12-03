@@ -107,11 +107,12 @@ func TestUploadTrackerDecide(t *testing.T) {
 			steps: []step{{0, clusterGone, failed, "deleted or terminated"}},
 		},
 		{
-			name: "another upload wins: tolerated until the settle window",
+			// A confirmed upload may still land after the other one; the
+			// upload timeout bounds the wait.
+			name: "another bundle in place: a confirmed upload keeps waiting",
 			steps: []step{
 				{0, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
-				{time.Minute, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
-				{uploadSettle, ok200(management.CABundleStateUPLOADED, "bundle-B"), failed, "another upload replaced"},
+				{3 * uploadSettle, ok200(management.CABundleStateUPLOADED, "bundle-B"), keepPolling, ""},
 			},
 		},
 		{
@@ -128,11 +129,13 @@ func TestUploadTrackerDecide(t *testing.T) {
 			steps: []step{{5 * sec, ok200(management.CABundleStateERROR, "", "bad cert"), failed, "failed: bad cert"}},
 		},
 		{
-			name:     "ERROR with an earlier ERROR is tolerated until the settle window",
+			// ERROR sticks until an upload completes, so it says nothing about
+			// a confirmed upload that is still in progress.
+			name:     "ERROR with an earlier ERROR: a confirmed upload keeps waiting",
 			hadError: true,
 			steps: []step{
 				{0, ok200(management.CABundleStateERROR, "", "old failure"), keepPolling, ""},
-				{uploadSettle, ok200(management.CABundleStateERROR, "", "old failure"), failed, "may be from an upload before this one"},
+				{3 * uploadSettle, ok200(management.CABundleStateERROR, "", "old failure"), keepPolling, ""},
 			},
 		},
 		{
@@ -171,32 +174,53 @@ func TestUploadTrackerMatchesNormalizedEcho(t *testing.T) {
 func TestRemovalTrackerDecide(t *testing.T) {
 	start := time.Now()
 	sec := time.Second
-	uploaded := ok200(management.CABundleStateUPLOADED, "bundle-A")
+	ours := ok200(management.CABundleStateUPLOADED, "bundle-A")
+	other := ok200(management.CABundleStateUPLOADED, "bundle-B")
 
 	tests := []struct {
-		name     string
-		settle   time.Duration
-		hadError bool
-		steps    []step
+		name    string
+		pending bool
+		steps   []step
 	}{
 		{
-			name: "old bundle while removing, then stable 404",
+			name: "DELETE once, old bundle while removing, then stable 404",
 			steps: []step{
-				{sec, uploaded, keepPolling, ""},
-				{20 * sec, uploaded, keepPolling, ""},
+				{0, ours, sendDelete, ""},
+				{20 * sec, ours, keepPolling, ""},
 				{25 * sec, noBundle, keepPolling, ""},
 				{30 * sec, noBundle, keepPolling, ""},
 				{35 * sec, noBundle, succeeded, ""},
 			},
 		},
 		{
-			name: "transient errors neither confirm nor reset the removal",
+			// Elapsed time alone is no reason to send DELETE again.
+			name: "a bundle still in place long after the DELETE gets no second DELETE",
+			steps: []step{
+				{0, ours, sendDelete, ""},
+				{3 * uploadSettle, ours, keepPolling, ""},
+			},
+		},
+		{
+			name: "nothing in place: no DELETE",
 			steps: []step{
 				{0, noBundle, keepPolling, ""},
-				{5 * sec, serverError, keepPolling, ""},
-				{10 * sec, transient, keepPolling, ""},
+				{5 * sec, noBundle, keepPolling, ""},
+				{10 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			// 404, 404, 503, 404 is not three consecutive absences.
+			name: "unreadable polls reset the absence",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, noBundle, keepPolling, ""},
+				{10 * sec, serverError, keepPolling, ""},
 				{15 * sec, noBundle, keepPolling, ""},
-				{20 * sec, noBundle, succeeded, ""},
+				{20 * sec, transient, keepPolling, ""},
+				{25 * sec, noJSON, keepPolling, ""},
+				{30 * sec, noBundle, keepPolling, ""},
+				{35 * sec, noBundle, keepPolling, ""},
+				{40 * sec, noBundle, succeeded, ""},
 			},
 		},
 		{
@@ -212,59 +236,92 @@ func TestRemovalTrackerDecide(t *testing.T) {
 			},
 		},
 		{
-			name:  "ERROR with the bundle in place stops",
-			steps: []step{{25 * sec, ok200(management.CABundleStateERROR, "bundle-A", "removal failed"), failed, "still in place"}},
+			name: "another bundle in place: no DELETE",
+			steps: []step{
+				{0, other, failed, "a different CA bundle is in place"},
+			},
 		},
 		{
-			name:     "ERROR with the bundle in place after an earlier failed removal waits for the settle window",
-			hadError: true,
+			name: "the same certificates spelled differently are ours",
 			steps: []step{
-				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), keepPolling, ""},
+				{0, ok200(management.CABundleStateUPLOADED, "bundle-A"), sendDelete, ""},
+			},
+		},
+		{
+			name: "ERROR with the bundle in place after the DELETE stops",
+			steps: []step{
+				{0, ours, sendDelete, ""},
+				{25 * sec, ok200(management.CABundleStateERROR, "bundle-A", "removal failed"), failed, "still in place"},
+			},
+		},
+		{
+			name: "ERROR from an earlier failed removal: DELETE, then wait for it to clear",
+			steps: []step{
+				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), sendDelete, ""},
+				{5 * sec, ok200(management.CABundleStateERROR, "bundle-A", "old"), keepPolling, ""},
 				{30 * sec, noBundle, keepPolling, ""},
 				{35 * sec, noBundle, keepPolling, ""},
 				{40 * sec, noBundle, succeeded, ""},
 			},
 		},
 		{
-			name:     "persistent ERROR after an earlier failed removal stops after the settle window",
-			hadError: true,
+			name: "persistent ERROR from an earlier failed removal stops after the settle window",
 			steps: []step{
-				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), keepPolling, ""},
+				{0, ok200(management.CABundleStateERROR, "bundle-A", "old"), sendDelete, ""},
 				{uploadSettle, ok200(management.CABundleStateERROR, "bundle-A", "old"), failed, "may be from a removal before this one"},
 			},
 		},
 		{
-			name:   "upload in flight: the bundle lands after the DELETE and is deleted again",
-			settle: uploadSettle,
+			name:    "PENDING: the upload lands late and is deleted",
+			pending: true,
 			steps: []step{
 				{0, noBundle, keepPolling, ""},
 				{5 * sec, noBundle, keepPolling, ""},
 				{10 * sec, noBundle, keepPolling, ""},
-				{40 * sec, uploaded, resendDelete, ""},
-				{45 * sec, uploaded, keepPolling, ""},
+				{40 * sec, ours, sendDelete, ""},
+				{45 * sec, ours, keepPolling, ""},
 				{70 * sec, noBundle, keepPolling, ""},
 				{75 * sec, noBundle, keepPolling, ""},
-				// The landed upload was deleted again; nothing else can land.
-				{80 * sec, noBundle, succeeded, ""},
+				{80 * sec, noBundle, keepPolling, ""},
+				// Another accepted attempt can still land within the window.
+				{uploadSettle, noBundle, succeeded, ""},
 			},
 		},
 		{
-			name:   "once the late upload is deleted again, its absence needs no second settle",
-			settle: uploadSettle,
+			name:    "PENDING: absence confirmed without the upload landing sends no DELETE",
+			pending: true,
 			steps: []step{
 				{0, noBundle, keepPolling, ""},
-				{uploadSettle - 10*time.Second, uploaded, resendDelete, ""},
-				{uploadSettle + 15*time.Second, noBundle, keepPolling, ""},
-				{uploadSettle + 20*time.Second, noBundle, keepPolling, ""},
-				{uploadSettle + 25*time.Second, noBundle, succeeded, ""},
+				{5 * sec, noBundle, keepPolling, ""},
+				{10 * sec, noBundle, keepPolling, ""},
+				{uploadSettle, noBundle, succeeded, ""},
 			},
 		},
 		{
-			name: "a bundle still in place long after the DELETE gets another DELETE",
+			// A retried POST can leave two accepted uploads; the window is
+			// fixed at the start, so the second is caught.
+			name:    "PENDING: two late uploads are both deleted",
+			pending: true,
 			steps: []step{
-				{5 * sec, uploaded, keepPolling, ""},
-				{uploadSettle, uploaded, resendDelete, ""},
-				{uploadSettle + 5*sec, uploaded, keepPolling, ""},
+				{0, noBundle, keepPolling, ""},
+				{30 * sec, ours, sendDelete, ""},
+				{55 * sec, noBundle, keepPolling, ""},
+				{60 * sec, noBundle, keepPolling, ""},
+				{65 * sec, noBundle, keepPolling, ""},
+				{70 * sec, ours, sendDelete, ""},
+				{95 * sec, noBundle, keepPolling, ""},
+				{100 * sec, noBundle, keepPolling, ""},
+				{uploadSettle, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name:    "PENDING: another bundle appears after ours was deleted",
+			pending: true,
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{30 * sec, ours, sendDelete, ""},
+				{55 * sec, noBundle, keepPolling, ""},
+				{60 * sec, other, failed, "a different CA bundle is in place"},
 			},
 		},
 		{
@@ -275,8 +332,72 @@ func TestRemovalTrackerDecide(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := &removalTracker{id: testClusterID, threshold: 3, settle: tt.settle, hadError: tt.hadError, deleted: start}
+			r := &removalTracker{id: testClusterID, want: "bundle-A", threshold: 3}
+			if tt.pending {
+				r.settleUntil = start.Add(uploadSettle)
+			}
 			runSteps(t, r.decide, start, tt.steps)
+		})
+	}
+}
+
+// TestRemovalTrackerDeleteFailed checks that a failed DELETE is sent again
+// on the next reading of the bundle.
+func TestRemovalTrackerDeleteFailed(t *testing.T) {
+	start := time.Now()
+	ours := ok200(management.CABundleStateUPLOADED, "bundle-A")
+	r := &removalTracker{id: testClusterID, want: "bundle-A", threshold: 3}
+
+	require.Equal(t, sendDelete, r.decide(ours, start).outcome)
+	r.deleteFailed()
+	require.Equal(t, sendDelete, r.decide(ours, start.Add(time.Second)).outcome)
+	require.Equal(t, keepPolling, r.decide(ours, start.Add(2*time.Second)).outcome)
+}
+
+func TestAbsenceTrackerDecide(t *testing.T) {
+	sec := time.Second
+	tests := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "stable absence",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, ok200(management.CABundleStateERROR, "", "upload failed"), keepPolling, ""},
+				{10 * sec, noBundle, succeeded, ""},
+			},
+		},
+		{
+			name: "404, 404, 503, 404 does not confirm the absence",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, noBundle, keepPolling, ""},
+				{10 * sec, serverError, keepPolling, ""},
+				{15 * sec, noBundle, keepPolling, ""},
+			},
+		},
+		{
+			name: "the bundle is back",
+			steps: []step{
+				{0, noBundle, keepPolling, ""},
+				{5 * sec, ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded, ""},
+			},
+		},
+		{
+			name:  "cluster deleted",
+			steps: []step{{0, clusterGone, succeeded, ""}},
+		},
+		{
+			name:  "401 stops",
+			steps: []step{{0, observation{status: http.StatusUnauthorized}, failed, "authentication"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := &absenceTracker{threshold: 3}
+			runSteps(t, a.decide, time.Now(), tt.steps)
 		})
 	}
 }
@@ -349,7 +470,7 @@ func TestPoll(t *testing.T) {
 		require.ErrorContains(t, err, "canceled")
 	})
 
-	t.Run("resends DELETE", func(t *testing.T) {
+	t.Run("sends DELETE", func(t *testing.T) {
 		resent := 0
 		n := 0
 		_, err := poll(t.Context(), time.Second,
@@ -361,7 +482,7 @@ func TestPoll(t *testing.T) {
 			func(observation, time.Time) decision {
 				switch n {
 				case 1:
-					return decision{outcome: resendDelete}
+					return decision{outcome: sendDelete}
 				case 2:
 					return decision{outcome: succeeded}
 				}
@@ -377,24 +498,24 @@ func TestPoll(t *testing.T) {
 		require.Equal(t, 1, resent)
 	})
 
-	t.Run("a resent DELETE that returns 403 stops the wait", func(t *testing.T) {
+	t.Run("a DELETE that returns 403 stops the wait", func(t *testing.T) {
 		resent := 0
 		_, err := poll(t.Context(), time.Minute,
 			func(context.Context) observation { return ok200(management.CABundleStateUPLOADED, "bundle-A") },
-			func(observation, time.Time) decision { return decision{outcome: resendDelete} },
+			func(observation, time.Time) decision { return decision{outcome: sendDelete} },
 			func(context.Context) (int, error) {
 				resent++
 
 				return http.StatusForbidden, errors.New("forbidden")
 			}, time.Now)
-		require.ErrorContains(t, err, "resending DELETE: status code Forbidden; authentication or authorization failure")
+		require.ErrorContains(t, err, "sending DELETE: status code Forbidden; authentication or authorization failure")
 		require.Equal(t, 1, resent, "no further DELETE after an authorization failure")
 	})
 
-	t.Run("a transient resend failure keeps polling and is reported on timeout", func(t *testing.T) {
+	t.Run("a transient DELETE failure keeps polling and is reported on timeout", func(t *testing.T) {
 		_, err := poll(t.Context(), 20*time.Millisecond,
 			func(context.Context) observation { return ok200(management.CABundleStateUPLOADED, "bundle-A") },
-			func(observation, time.Time) decision { return decision{outcome: resendDelete} },
+			func(observation, time.Time) decision { return decision{outcome: sendDelete} },
 			func(context.Context) (int, error) { return 0, errors.New("connection reset") }, time.Now)
 		require.ErrorContains(t, err, "timed out")
 	})
@@ -549,10 +670,7 @@ func TestUploadTrackerFinalErrors(t *testing.T) {
 
 	require.True(t, isFinal(newTracker(false).decide(clusterGone, start)))
 	require.True(t, isFinal(newTracker(false).decide(ok200(management.CABundleStateERROR, "", "bad"), start)))
-	require.True(t, isFinal(newTracker(false).decide(ok200(management.CABundleStateUPLOADED, "bundle-B"), start.Add(uploadSettle))))
 	require.False(t, isFinal(newTracker(false).decide(observation{status: http.StatusUnauthorized}, start)))
-	require.False(t, isFinal(newTracker(true).decide(ok200(management.CABundleStateERROR, "", "old"), start.Add(uploadSettle))),
-		"the ERROR may be from an earlier upload, and this one may still land")
 }
 
 func TestUploadTrackerUncertainSubmission(t *testing.T) {
@@ -562,13 +680,23 @@ func TestUploadTrackerUncertainSubmission(t *testing.T) {
 	runSteps(t, u.decide, start, []step{
 		{0, noBundle, keepPolling, ""},
 		{time.Minute, noBundle, keepPolling, ""},
-		{uploadSettle, noBundle, failed, "did not complete (connection reset), and no CA bundle appeared within 2m0s; last observed: HTTP 404, no CA bundle"},
+		{uploadSettle, noBundle, failed, "did not complete (connection reset), and the uploaded CA bundle did not appear within 2m0s; last observed: HTTP 404, no CA bundle"},
 	})
 
-	d := (&uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("x")}).
-		decide(noBundle, start.Add(uploadSettle))
-	var final finalUploadError
-	require.False(t, errors.As(d.err, &final), "the upload may still land, so Create records it as PENDING")
+	// Whatever is observed once the upload would have landed, it may still
+	// land, so Create records it as PENDING rather than dropping it.
+	for _, o := range []observation{
+		noBundle,
+		ok200(management.CABundleStateUPLOADED, "bundle-B"),
+		ok200(management.CABundleStateERROR, "", "old failure"),
+		serverError,
+	} {
+		u := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, hadError: true, posted: start, uncertain: errors.New("x")}
+		d := u.decide(o, start.Add(uploadSettle))
+		require.Equalf(t, failed, d.outcome, "%s", o)
+		var final finalUploadError
+		require.Falsef(t, errors.As(d.err, &final), "%s", o)
+	}
 
 	landed := &uploadTracker{id: testClusterID, want: "bundle-A", threshold: 2, posted: start, uncertain: errors.New("POST returned 409 Conflict")}
 	runSteps(t, landed.decide, start, []step{
