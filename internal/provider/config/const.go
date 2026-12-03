@@ -46,7 +46,7 @@ const (
 	// MTLSCABundleUploadTimeout limits the wait for an uploaded mTLS CA bundle to be in place.
 	MTLSCABundleUploadTimeout = 10 * time.Minute
 	// MTLSCABundleRemovalTimeout limits the wait for a removed mTLS CA bundle to be gone.
-	MTLSCABundleRemovalTimeout = 10 * time.Minute
+	MTLSCABundleRemovalTimeout = 5 * time.Minute
 	// PortalAPIKeysPageRedirect redirects to the API keys page of the default organization.
 	PortalAPIKeysPageRedirect = "https://portal.singlestore.com/organizations/org-id/api-keys" //nolint:gosec
 	// SupportURL directs to SingleStore support.
@@ -76,8 +76,6 @@ const (
 	WorkspaceConsistencyThreshold = 5
 	// PrivateConnectionConsistencyThreshold is the count of polling iterations where the state should equal the desired state.
 	PrivateConnectionConsistencyThreshold = 5
-	// MTLSCABundleConsistencyThreshold is the count of consecutive polls that must agree before an mTLS CA bundle upload or removal is complete.
-	MTLSCABundleConsistencyThreshold = 3
 	// FlowInstanceCreationTimeout limits the Flow instance creation time.
 	FlowInstanceCreationTimeout = time.Hour
 	// FlowInstanceConsistencyThreshold is the count of polling iterations where the status should consistently be Running.

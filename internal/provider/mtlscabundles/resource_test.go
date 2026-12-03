@@ -55,12 +55,9 @@ type fakeAPI struct {
 	// acceptThenFailPost makes the next POST land the bundle but answer 500,
 	// so the HTTP client retries it and gets 409.
 	acceptThenFailPost bool
-	// otherBundleOnPost makes the next POST find this bundle already in place.
-	otherBundleOnPost string
-	// deleteNotFoundOnce makes the next DELETE answer 404 without acting.
-	deleteNotFoundOnce bool
-	// notFoundGETs makes the next GETs answer 404 whatever is in place.
-	notFoundGETs int
+	// swapAfterGETs, when positive, installs swapTo after that many more GETs.
+	swapAfterGETs int
+	swapTo        string
 
 	posts, deletes int
 }
@@ -85,12 +82,6 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclo
 		f.post(w, r)
 	case r.URL.Path == bundlePath && r.Method == http.MethodDelete:
 		f.deletes++
-		if f.deleteNotFoundOnce {
-			f.deleteNotFoundOnce = false
-			w.WriteHeader(http.StatusNotFound)
-
-			return
-		}
 		if f.bundle != nil && f.bundle.CaBundle != "" && f.inFlight == nil {
 			f.removeIn = f.removeAfter
 		}
@@ -109,11 +100,10 @@ func (f *fakeAPI) get(w http.ResponseWriter) {
 		return
 	}
 
-	if f.notFoundGETs > 0 {
-		f.notFoundGETs--
-		w.WriteHeader(http.StatusNotFound)
-
-		return
+	if f.swapAfterGETs > 0 {
+		if f.swapAfterGETs--; f.swapAfterGETs == 0 {
+			f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: f.swapTo}
+		}
 	}
 
 	if f.inFlight != nil {
@@ -156,11 +146,6 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 
 		return
-	}
-
-	if f.otherBundleOnPost != "" {
-		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: f.otherBundleOnPost}
-		f.otherBundleOnPost = ""
 	}
 
 	if f.bundle != nil && f.bundle.CaBundle != "" {
@@ -232,7 +217,6 @@ func TestMTLSCABundleCRUD(t *testing.T) {
 				resource.TestCheckResourceAttr(resourceAddress, "id", clusterID.String()),
 				resource.TestCheckResourceAttr(resourceAddress, "cluster_id", clusterID.String()),
 				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
 			),
 		},
 		resource.TestStep{
@@ -244,10 +228,7 @@ func TestMTLSCABundleCRUD(t *testing.T) {
 			// Replacement removes the old bundle before uploading the new one;
 			// otherwise POST would return 409.
 			Config: bundleConfig(ca2),
-			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-			),
+			Check:  resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
 		},
 	)
 
@@ -260,8 +241,9 @@ func TestMTLSCABundleCRUD(t *testing.T) {
 func TestMTLSCABundleExistingBundle(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	other, _ := mtlscabundles.NewTestCAPEM(t, "other")
 	f.set(func(f *fakeAPI) {
-		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca1}
+		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: other}
 	})
 
 	unitTest(t, url, resource.TestStep{
@@ -269,8 +251,26 @@ func TestMTLSCABundleExistingBundle(t *testing.T) {
 		ExpectError: regexp.MustCompile(`(?s)already has an mTLS CA bundle.*terraform import`),
 	})
 
+	_, deletes := f.counts()
+	require.Zero(t, deletes, "nothing was saved, so the other bundle is left alone")
+	require.Equal(t, other, f.bundle.CaBundle)
+}
+
+// TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
+// answers 500: the HTTP client retries it, and the retry gets 409 because the
+// first attempt landed. GET returns the same bundle, so Create succeeds.
+func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.acceptThenFailPost = true })
+
+	unitTest(t, url, resource.TestStep{
+		Config: bundleConfig(ca1),
+		Check:  resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+	})
+
 	posts, _ := f.counts()
-	require.Zero(t, posts)
+	require.Equal(t, 2, posts, "the HTTP client retried the POST")
 }
 
 // TestMTLSCABundleClusterIDSpelling checks that Read keeps the configured
@@ -336,87 +336,6 @@ func TestMTLSCABundleEquivalentSpellings(t *testing.T) {
 	require.Equal(t, 1, posts)
 }
 
-// TestMTLSCABundlePendingWithoutBundle checks that Read keeps a PENDING
-// resource, with the intended bundle, while no bundle is in place, and that
-// the plan replaces it even if the resource was untainted.
-func TestMTLSCABundlePendingWithoutBundle(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) {
-		f.landAfter = 1 << 30 // The upload never lands.
-		f.unauthorizedAfterPost = 1
-	})
-
-	unitTest(t, url,
-		resource.TestStep{
-			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`recorded the bundle as PENDING`),
-		},
-		resource.TestStep{
-			RefreshState:       true,
-			ExpectNonEmptyPlan: true,
-			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "state", "PENDING"),
-				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-			),
-		},
-		resource.TestStep{
-			// Let the replacement finish so the test can destroy it.
-			PreConfig: func() { f.set(func(f *fakeAPI) { f.inFlight, f.landAfter = nil, 2 }) },
-			Config:    bundleConfig(ca1),
-		},
-	)
-}
-
-// TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
-// answers 500: the HTTP client retries it, and the retry gets 409 because the
-// first attempt landed. Create adopts its own bundle instead of failing.
-func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) { f.acceptThenFailPost = true })
-
-	unitTest(t, url, resource.TestStep{
-		Config: bundleConfig(ca1),
-		Check: resource.ComposeAggregateTestCheckFunc(
-			resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-			resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-		),
-	})
-
-	posts, _ := f.counts()
-	require.Equal(t, 2, posts, "the HTTP client retried the POST")
-}
-
-func TestMTLSCABundleConflictWithAnotherBundle(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	other, _ := mtlscabundles.NewTestCAPEM(t, "other")
-	f.set(func(f *fakeAPI) { f.otherBundleOnPost = other })
-
-	unitTest(t, url, resource.TestStep{
-		Config:      bundleConfig(ca1),
-		ExpectError: regexp.MustCompile(`(?s)already has an mTLS CA bundle.*terraform import`),
-	})
-
-	_, deletes := f.counts()
-	require.Zero(t, deletes, "nothing was recorded, so the other bundle is left alone")
-}
-
-func TestMTLSCABundleUploadErrorIsNotRecorded(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) { f.uploadFails = true })
-
-	unitTest(t, url, resource.TestStep{
-		Config:      bundleConfig(ca1),
-		ExpectError: regexp.MustCompile(`(?s)uploading the CA bundle for cluster .*failed: invalid certificate`),
-	})
-
-	_, deletes := f.counts()
-	require.Zero(t, deletes, "nothing was recorded, so destroy has nothing to delete")
-}
-
 func TestMTLSCABundleInvalidBundleFailsAtPlan(t *testing.T) {
 	f, url := startFake(t)
 	ca1, key1 := mtlscabundles.NewTestCAPEM(t, "ca-1")
@@ -431,59 +350,64 @@ func TestMTLSCABundleInvalidBundleFailsAtPlan(t *testing.T) {
 	require.Zero(t, posts)
 }
 
-func TestMTLSCABundleRemovedOutsideTerraform(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+// TestMTLSCABundleDrift covers Read mirroring the API: a removed bundle, or
+// an empty one after a failed upload, plans a create; a different bundle is
+// stored and plans a replacement.
+func TestMTLSCABundleDrift(t *testing.T) {
+	for name, gone := range map[string]*management.CABundle{
+		"removed":       nil,
+		"failed upload": {State: management.CABundleStateERROR},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, url := startFake(t)
+			ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
 
-	unitTest(t, url,
-		resource.TestStep{Config: bundleConfig(ca1)},
-		resource.TestStep{
-			PreConfig:          func() { f.set(func(f *fakeAPI) { f.bundle = nil }) },
-			Config:             bundleConfig(ca1),
-			PlanOnly:           true,
-			ExpectNonEmptyPlan: true,
-		},
-		resource.TestStep{
-			// A failed upload leaves ERROR with nothing in place.
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) { f.bundle = &management.CABundle{State: management.CABundleStateERROR} })
+			unitTest(t, url,
+				resource.TestStep{Config: bundleConfig(ca1)},
+				resource.TestStep{
+					PreConfig:          func() { f.set(func(f *fakeAPI) { f.bundle = gone }) },
+					Config:             bundleConfig(ca1),
+					PlanOnly:           true,
+					ExpectNonEmptyPlan: true,
+				},
+			)
+		})
+	}
+
+	t.Run("different bundle", func(t *testing.T) {
+		f, url := startFake(t)
+		ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+		other, _ := mtlscabundles.NewTestCAPEM(t, "other")
+
+		unitTest(t, url,
+			resource.TestStep{Config: bundleConfig(ca1)},
+			resource.TestStep{
+				PreConfig: func() {
+					f.set(func(f *fakeAPI) {
+						f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: other}
+					})
+				},
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check:              resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", other),
 			},
-			Config:             bundleConfig(ca1),
-			PlanOnly:           true,
-			ExpectNonEmptyPlan: true,
-		},
-	)
+			resource.TestStep{
+				// The plan replaces the other bundle with the configured one.
+				Config: bundleConfig(ca1),
+				Check: func(*terraform.State) error {
+					require.Equal(t, ca1, f.bundle.CaBundle)
+
+					return nil
+				},
+			},
+		)
+	})
 }
 
+// TestMTLSCABundleFailedRemovalKeepsResource checks that ERROR with the
+// bundle still in place (a failed removal) keeps the resource, and that a
+// replacement from there removes and uploads again.
 func TestMTLSCABundleFailedRemovalKeepsResource(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-
-	unitTest(t, url,
-		resource.TestStep{Config: bundleConfig(ca1)},
-		resource.TestStep{
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) {
-					f.bundle = &management.CABundle{State: management.CABundleStateERROR, CaBundle: ca1, ErrorMessage: ptr("removal failed")}
-				})
-			},
-			RefreshState: true,
-			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "ERROR"),
-		},
-		resource.TestStep{
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) { f.bundle.State = management.CABundleStateUPLOADED })
-			},
-			RefreshState: true,
-			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-		},
-	)
-}
-
-// TestMTLSCABundleReplaceFromErrorState replaces a resource whose stored state
-// is ERROR without a taint. state uses UseStateForUnknown; a replacement must
-// still plan it as unknown, or Terraform would reject the UPLOADED result.
-func TestMTLSCABundleReplaceFromErrorState(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
 	ca2, _ := mtlscabundles.NewTestCAPEM(t, "ca-2")
@@ -496,70 +420,43 @@ func TestMTLSCABundleReplaceFromErrorState(t *testing.T) {
 					f.bundle = &management.CABundle{State: management.CABundleStateERROR, CaBundle: ca1, ErrorMessage: ptr("removal failed")}
 				})
 			},
-			RefreshState: true,
-			Check:        resource.TestCheckResourceAttr(resourceAddress, "state", "ERROR"),
+			Config:   bundleConfig(ca1),
+			PlanOnly: true,
 		},
 		resource.TestStep{
-			// Refresh still reads ERROR, so the replacement is planned from it.
 			Config: bundleConfig(ca2),
-			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-			),
+			Check: func(*terraform.State) error {
+				require.Equal(t, ca2, f.bundle.CaBundle)
+
+				return nil
+			},
 		},
 	)
 }
 
-// TestMTLSCABundleDeleteNotFound covers DELETE answering 404, which the API
-// documents as a missing or terminated cluster. While the bundle is still in
-// place, the next poll sends DELETE again.
-func TestMTLSCABundleDeleteNotFound(t *testing.T) {
+// TestMTLSCABundleUploadTimeout covers an upload that does not land within
+// the timeout: Create fails but saves the resource, Terraform taints it, and
+// the next apply finds nothing to delete and uploads again.
+func TestMTLSCABundleUploadTimeout(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-
-	unitTest(t, url,
-		resource.TestStep{Config: bundleConfig(ca1)},
-		resource.TestStep{
-			PreConfig: func() { f.set(func(f *fakeAPI) { f.deleteNotFoundOnce = true }) },
-			Config:    bundleConfig(ca1),
-			Destroy:   true,
-		},
-	)
-
-	_, deletes := f.counts()
-	require.Equal(t, 2, deletes, "the 404 DELETE, then one that removed the bundle")
-	require.Nil(t, f.bundle)
-}
-
-// TestMTLSCABundleUnconfirmedUpload covers an upload the wait could not
-// confirm: the resource is stored as PENDING and tainted, Read keeps it while
-// the bundle is absent, and Delete waits for the upload to land and removes
-// it before the replacement is uploaded.
-func TestMTLSCABundleUnconfirmedUpload(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) {
-		// Enough GETs that the upload lands during the Delete wait, after the
-		// refreshes that precede it.
-		f.landAfter = 8
-		f.unauthorizedAfterPost = 1
-	})
+	f.set(func(f *fakeAPI) { f.landAfter = 1 << 30 })
 
 	unitTest(t, url,
 		resource.TestStep{
 			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`(?s)authentication or authorization failure.*recorded the bundle as PENDING`),
+			ExpectError: regexp.MustCompile(`(?s)timed out after .*last observed: HTTP 404.*saved as tainted`),
 		},
 		resource.TestStep{
-			Config: bundleConfig(ca1),
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.inFlight, f.landAfter = nil, 2 }) },
+			Config:    bundleConfig(ca1),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
 				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
 				notTainted,
 				func(*terraform.State) error {
 					posts, deletes := f.counts()
 					require.Equal(t, 2, posts, "the tainted resource is replaced")
-					require.Equal(t, 1, deletes, "no DELETE until the late upload landed")
+					require.Zero(t, deletes, "nothing landed, so nothing to delete")
 
 					return nil
 				},
@@ -568,30 +465,27 @@ func TestMTLSCABundleUnconfirmedUpload(t *testing.T) {
 	)
 }
 
-// TestMTLSCABundleUnconfirmedUploadNeverLands covers a PENDING upload that
-// never lands: Delete confirms the absence through the late-upload window
-// and sends no DELETE.
-func TestMTLSCABundleUnconfirmedUploadNeverLands(t *testing.T) {
+// TestMTLSCABundleUploadTimeoutLandsLate covers an upload that lands after
+// the timeout: the next apply deletes it and uploads again.
+func TestMTLSCABundleUploadTimeoutLandsLate(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) {
-		f.landAfter = 1 << 30
-		f.unauthorizedAfterPost = 1
-	})
+	f.set(func(f *fakeAPI) { f.landAfter = 1 << 30 })
 
 	unitTest(t, url,
 		resource.TestStep{
 			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`recorded the bundle as PENDING`),
+			ExpectError: regexp.MustCompile(`saved as tainted`),
 		},
 		resource.TestStep{
-			PreConfig: func() { f.set(func(f *fakeAPI) { f.inFlight, f.landAfter = nil, 2 }) },
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.landIn, f.landAfter = 0, 2 }) },
 			Config:    bundleConfig(ca1),
 			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
+				notTainted,
 				func(*terraform.State) error {
-					_, deletes := f.counts()
-					require.Zero(t, deletes)
+					posts, deletes := f.counts()
+					require.Equal(t, 2, posts)
+					require.Equal(t, 1, deletes, "the late upload was deleted before uploading again")
 					require.Equal(t, ca1, f.bundle.CaBundle)
 
 					return nil
@@ -601,10 +495,35 @@ func TestMTLSCABundleUnconfirmedUploadNeverLands(t *testing.T) {
 	)
 }
 
-// TestMTLSCABundleConflict covers another upload replacing the bundle outside
-// Terraform: Read keeps the expected bundle in state, the plan is empty, and
-// destroy fails without sending DELETE, leaving the other bundle in place.
-func TestMTLSCABundleConflict(t *testing.T) {
+// TestMTLSCABundleUploadError covers a failed upload: GET reports ERROR,
+// which may be left by an earlier attempt, so Create waits for the timeout
+// and reports the error message.
+func TestMTLSCABundleUploadError(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.uploadFails = true })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)timed out after .*state ERROR.*error: invalid certificate`),
+	})
+}
+
+func TestMTLSCABundleUploadUnauthorized(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.unauthorizedAfterPost = 1 })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)authentication or authorization failure.*saved as tainted`),
+	})
+}
+
+// TestMTLSCABundleDeleteLeavesDifferentBundle covers another bundle uploaded
+// after the refresh that preceded destroy: Delete sends no DELETE and leaves
+// it in place.
+func TestMTLSCABundleDeleteLeavesDifferentBundle(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
 	other, _ := mtlscabundles.NewTestCAPEM(t, "other")
@@ -612,103 +531,47 @@ func TestMTLSCABundleConflict(t *testing.T) {
 	unitTest(t, url,
 		resource.TestStep{Config: bundleConfig(ca1)},
 		resource.TestStep{
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) {
-					f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: other}
-				})
-			},
-			RefreshState: true,
-			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-				resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-			),
+			// The refresh sees ca1; Delete's GET sees the other bundle.
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.swapAfterGETs, f.swapTo = 2, other }) },
+			Config:    bundleConfig(ca1),
+			Destroy:   true,
 		},
-		resource.TestStep{Config: bundleConfig(ca1), PlanOnly: true},
+	)
+
+	_, deletes := f.counts()
+	require.Zero(t, deletes)
+	require.Equal(t, other, f.bundle.CaBundle)
+}
+
+// TestMTLSCABundleRemovalTimeout covers a bundle still in place when the
+// removal wait ends: destroy fails and keeps the resource.
+func TestMTLSCABundleRemovalTimeout(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
 		resource.TestStep{
+			PreConfig:   func() { f.set(func(f *fakeAPI) { f.removeAfter = 1 << 30 }) },
 			Config:      bundleConfig(ca1),
 			Destroy:     true,
-			ExpectError: regexp.MustCompile(`(?s)a different CA bundle is in place.*did not remove it`),
+			ExpectError: regexp.MustCompile(`(?s)Failed to wait for the removal.*timed out after .*state UPLOADED`),
 		},
 		resource.TestStep{
-			PreConfig: func() {
-				_, deletes := f.counts()
-				require.Zero(t, deletes)
-				require.Equal(t, other, f.bundle.CaBundle)
-				// The other bundle is removed outside Terraform, so destroy can finish.
-				f.set(func(f *fakeAPI) { f.bundle = nil })
-			},
-			Config:             bundleConfig(ca1),
-			PlanOnly:           true,
-			ExpectNonEmptyPlan: true,
-		},
-	)
-}
-
-// TestMTLSCABundleConflictWhilePending covers another bundle appearing while
-// an upload is PENDING: Read keeps the intended bundle, and the replacement
-// fails in Delete without sending DELETE.
-func TestMTLSCABundleConflictWhilePending(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	other, _ := mtlscabundles.NewTestCAPEM(t, "other")
-	f.set(func(f *fakeAPI) {
-		f.landAfter = 1 << 30
-		f.unauthorizedAfterPost = 1
-	})
-
-	unitTest(t, url,
-		resource.TestStep{
-			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`recorded the bundle as PENDING`),
-		},
-		resource.TestStep{
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) {
-					f.inFlight = nil
-					f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: other}
-				})
-			},
-			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`(?s)a different CA bundle is in place.*did not remove it`),
-		},
-		resource.TestStep{
-			PreConfig: func() {
-				_, deletes := f.counts()
-				require.Zero(t, deletes)
-				require.Equal(t, other, f.bundle.CaBundle)
-				f.set(func(f *fakeAPI) { f.bundle, f.landAfter = nil, 2 })
-			},
-			RefreshState:       true,
-			ExpectNonEmptyPlan: true,
-			Check: resource.ComposeAggregateTestCheckFunc(
-				resource.TestCheckResourceAttr(resourceAddress, "state", "PENDING"),
-				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-			),
-		},
-	)
-}
-
-// TestMTLSCABundleTransientNotFound checks that Read confirms an absence
-// before dropping a confirmed bundle: one 404 does not upload it again.
-func TestMTLSCABundleTransientNotFound(t *testing.T) {
-	f, url := startFake(t)
-	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-
-	unitTest(t, url,
-		resource.TestStep{Config: bundleConfig(ca1)},
-		resource.TestStep{
-			PreConfig: func() { f.set(func(f *fakeAPI) { f.notFoundGETs = 2 }) },
+			// Let the final destroy finish.
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.removeIn, f.removeAfter = 1, 1 }) },
 			Config:    bundleConfig(ca1),
-			PlanOnly:  true,
 		},
 	)
-
-	posts, _ := f.counts()
-	require.Equal(t, 1, posts)
 }
 
 func notTainted(s *terraform.State) error {
-	if s.RootModule().Resources[resourceAddress].Primary.Tainted {
+	rs, ok := s.RootModule().Resources[resourceAddress]
+	if !ok || rs.Primary == nil {
+		return fmt.Errorf("%s is not in state", resourceAddress)
+	}
+
+	if rs.Primary.Tainted {
 		return fmt.Errorf("%s is still tainted", resourceAddress)
 	}
 
@@ -789,7 +652,6 @@ func TestMTLSCABundleResourceIntegration(t *testing.T) {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPair(resourceAddress, "cluster_id", "singlestoredb_cluster.this", "id"),
 					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
-					resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
 				),
 			},
 			{
@@ -799,10 +661,7 @@ func TestMTLSCABundleResourceIntegration(t *testing.T) {
 			},
 			{
 				Config: mtlsIntegrationConfig(ca2),
-				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
-					resource.TestCheckResourceAttr(resourceAddress, "state", "UPLOADED"),
-				),
+				Check:  resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca2),
 			},
 			{
 				Config: mtlsIntegrationConfig(ca2, mtlsUserHCL),
