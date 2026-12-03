@@ -15,7 +15,3 @@ resource "singlestoredb_mtls_ca_bundle" "this" {
   cluster_id = var.cluster_id
   ca_bundle  = file("${path.module}/client-ca.pem") // The CA certificates that issued your client certificates.
 }
-
-output "state" {
-  value = singlestoredb_mtls_ca_bundle.this.state
-}

@@ -5,22 +5,14 @@ import (
 	"time"
 )
 
-// setPollInterval shortens the poll interval and returns a function that restores it.
-func setPollInterval(d time.Duration) func() {
-	prev := pollInterval
-	pollInterval = d
-
-	return func() { pollInterval = prev }
-}
-
 // ShortenWaits makes the waits fast for tests in package mtlscabundles_test.
 func ShortenWaits(t *testing.T) {
 	t.Helper()
 
-	prevPoll, prevSettle, prevGrace, prevLookup := pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval
-	pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval = time.Millisecond, 50*time.Millisecond, 50*time.Millisecond, 0
+	prevPoll, prevUpload, prevRemoval := pollInterval, uploadTimeout, removalTimeout
+	pollInterval, uploadTimeout, removalTimeout = time.Millisecond, time.Second, time.Second
 	t.Cleanup(func() {
-		pollInterval, uploadSettle, clusterNotFoundGrace, clusterLookupInterval = prevPoll, prevSettle, prevGrace, prevLookup
+		pollInterval, uploadTimeout, removalTimeout = prevPoll, prevUpload, prevRemoval
 	})
 }
 
