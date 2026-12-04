@@ -148,11 +148,19 @@ func (r *mtlsCABundleResource) upload(ctx context.Context, id management.Cluster
 			return false, serr
 		}
 
-		if current.absent() || !sameBundle(current.bundle.CaBundle, bundle) {
+		// A POST during an upload is accepted, so a 409 with nothing in place
+		// means a removal ran between POST and GET; importing would find
+		// nothing.
+		if current.absent() {
+			return false, conflictWithoutBundleError(id)
+		}
+
+		if !sameBundle(current.bundle.CaBundle, bundle) {
 			return false, existingBundleError(id)
 		}
 
-		return true, nil
+		// PENDING is reserved in the API; if it is returned, wait for UPLOADED.
+		return current.bundle.State != management.CABundleStatePENDING, nil
 	}
 
 	return false, util.StatusOK(postResp, err, notFoundIsMissingCluster(id))
@@ -319,6 +327,14 @@ func existingBundleError(id management.ClusterID) *util.SummaryWithDetailError {
 		Detail: fmt.Sprintf("The workspace group of cluster %s already has a CA bundle. "+
 			"Clusters in a workspace group share one CA bundle, so it may be managed by a singlestoredb_mtls_ca_bundle for another cluster in the group. "+
 			"To manage it with this resource, import it: terraform import ADDRESS %s", id, id),
+	}
+}
+
+func conflictWithoutBundleError(id management.ClusterID) *util.SummaryWithDetailError {
+	return &util.SummaryWithDetailError{
+		Summary: "The mTLS CA bundle changed during the upload",
+		Detail: fmt.Sprintf("The upload for cluster %s returned 409 Conflict, but the workspace group now has no CA bundle, "+
+			"so another upload or removal may have run at the same time. Run terraform apply again.", id),
 	}
 }
 
