@@ -12,7 +12,7 @@ require (
 	github.com/hashicorp/terraform-plugin-go v0.25.0
 	github.com/hashicorp/terraform-plugin-sdk/v2 v2.35.0
 	// TODO: remove dev when we drop support of workspaces in provider or SDK has workspace support
-	github.com/singlestore-labs/singlestore-go/management v1.2.178-dev
+	github.com/singlestore-labs/singlestore-go/management v1.2.183-dev
 	github.com/stretchr/testify v1.11.1
 )
 

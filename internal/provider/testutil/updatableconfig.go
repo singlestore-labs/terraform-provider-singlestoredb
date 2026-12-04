@@ -11,6 +11,7 @@ import (
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/config"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/flow"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/invitations"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/privateconnections"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/roles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/sql"
@@ -138,6 +139,10 @@ func (uc UpdatableConfig) WithClusterListDataSource(clusterListName string) Attr
 
 func (uc UpdatableConfig) WithClusterResource(clusterName string) AttributeSetter {
 	return withAttribute(uc, config.ResourceTypeName, []string{resourceTypeName(clusters.ResourceName), clusterName})
+}
+
+func (uc UpdatableConfig) WithMTLSCABundleResource(name string) AttributeSetter {
+	return withAttribute(uc, config.ResourceTypeName, []string{resourceTypeName(mtlscabundles.ResourceName), name})
 }
 
 func (uc UpdatableConfig) WithSQLQueryDataSource(sqlQueryName string) AttributeSetter {
