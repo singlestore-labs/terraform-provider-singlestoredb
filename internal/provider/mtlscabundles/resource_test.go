@@ -58,6 +58,11 @@ type fakeAPI struct {
 	// swapAfterGETs, when positive, installs swapTo after that many more GETs.
 	swapAfterGETs int
 	swapTo        string
+	// conflictWithoutBundle makes the next POST answer 409 although nothing
+	// is in place, as when a removal runs between POST and GET.
+	conflictWithoutBundle bool
+	// pendingGETs keeps the bundle PENDING for that many more GETs.
+	pendingGETs int
 
 	posts, deletes int
 }
@@ -92,7 +97,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclo
 	}
 }
 
-func (f *fakeAPI) get(w http.ResponseWriter) {
+func (f *fakeAPI) get(w http.ResponseWriter) { //nolint:cyclop // One case per simulated behavior.
 	if f.unauthorizedGETs > 0 {
 		f.unauthorizedGETs--
 		w.WriteHeader(http.StatusUnauthorized)
@@ -103,6 +108,12 @@ func (f *fakeAPI) get(w http.ResponseWriter) {
 	if f.swapAfterGETs > 0 {
 		if f.swapAfterGETs--; f.swapAfterGETs == 0 {
 			f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: f.swapTo}
+		}
+	}
+
+	if f.pendingGETs > 0 && f.bundle != nil {
+		if f.pendingGETs--; f.pendingGETs == 0 {
+			f.bundle.State = management.CABundleStateUPLOADED
 		}
 	}
 
@@ -148,7 +159,8 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if f.bundle != nil && f.bundle.CaBundle != "" {
+	if f.conflictWithoutBundle || (f.bundle != nil && f.bundle.CaBundle != "") {
+		f.conflictWithoutBundle = false
 		w.WriteHeader(http.StatusConflict)
 		_, _ = w.Write([]byte("the CA bundle you are trying to add already exists"))
 
@@ -271,6 +283,46 @@ func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
 
 	posts, _ := f.counts()
 	require.Equal(t, 2, posts, "the HTTP client retried the POST")
+}
+
+// TestMTLSCABundleConflictWithoutBundle covers a 409 whose GET finds no
+// bundle: there is nothing to import, so the error says to apply again.
+func TestMTLSCABundleConflictWithoutBundle(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.conflictWithoutBundle = true })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`(?s)changed during the upload.*Run terraform apply again`),
+	})
+}
+
+// TestMTLSCABundleConflictPending covers a 409 whose GET shows the same
+// bundle still PENDING: Create waits for UPLOADED instead of returning early.
+func TestMTLSCABundleConflictPending(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) {
+		f.bundle = &management.CABundle{State: management.CABundleStatePENDING, CaBundle: ca1}
+		f.pendingGETs = 3
+	})
+
+	unitTest(t, url, resource.TestStep{
+		Config: bundleConfig(ca1),
+		Check: func(*terraform.State) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.bundle.State != management.CABundleStateUPLOADED {
+				return fmt.Errorf("create returned while the bundle was %s", f.bundle.State)
+			}
+
+			return nil
+		},
+	})
+
+	posts, _ := f.counts()
+	require.Equal(t, 1, posts)
 }
 
 // TestMTLSCABundleClusterIDSpelling checks that Read keeps the configured
