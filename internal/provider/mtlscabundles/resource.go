@@ -112,23 +112,26 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	landed, serr := r.upload(ctx, id, bundle)
+	plan.ID = types.StringValue(id.String())
+	landed, mayHaveLanded, serr := r.upload(ctx, id, bundle)
 	if serr != nil {
+		// Without state, an upload that landed is left in place even after
+		// the resource is removed from config, so save it as tainted.
+		if mayHaveLanded {
+			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			serr.Detail += "\n\n" + savedAsTainted
+		}
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
 
-	plan.ID = types.StringValue(id.String())
 	if !landed {
 		_, werr := poll(ctx, uploadTimeout, r.observer(id), uploaded(bundle))
 		if werr != nil {
-			// The upload may still land, so save the resource: Terraform taints
-			// it, and the next apply's Delete removes it if it is in place
-			// before uploading again.
+			// The upload may still land.
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-			resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id), werr.Error()+
-				". The resource is saved as tainted; the next apply removes the bundle if it is in place and uploads it again.")
+			resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id), werr.Error()+". "+savedAsTainted)
 
 			return
 		}
@@ -137,33 +140,54 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// upload sends POST. It reports whether the bundle is already in place: the
-// shared HTTP client retries a POST after 5xx, 429, or a network error, so a
-// retry gets 409 once an earlier attempt has landed.
-func (r *mtlsCABundleResource) upload(ctx context.Context, id management.ClusterID, bundle string) (bool, *util.SummaryWithDetailError) {
+// upload sends POST. The first result reports whether the bundle is already
+// in place: the shared HTTP client retries a POST after 5xx, 429, or a network
+// error, so a retry gets 409 once an earlier attempt has landed. On error, the
+// second reports whether an attempt may have been accepted anyway: the client
+// gives up after its retries without knowing whether any of them landed.
+func (r *mtlsCABundleResource) upload(ctx context.Context, id management.ClusterID, bundle string) (bool, bool, *util.SummaryWithDetailError) {
 	postResp, err := r.PostV2ClustersClusterIDCaBundleWithResponse(ctx, id, management.CABundleUpload{CaBundle: bundle})
 	if err == nil && postResp.StatusCode() == http.StatusConflict {
 		current, serr := r.read(ctx, id)
 		if serr != nil {
-			return false, serr
+			// The 409 may have come from a retry after this upload landed.
+			// Saving is safe: Delete removes only a bundle matching ca_bundle.
+			return false, true, serr
 		}
 
 		// A POST during an upload is accepted, so a 409 with nothing in place
 		// means a removal ran between POST and GET; importing would find
 		// nothing.
 		if current.absent() {
-			return false, conflictWithoutBundleError(id)
+			return false, false, conflictWithoutBundleError(id)
 		}
 
 		if !sameBundle(current.bundle.CaBundle, bundle) {
-			return false, existingBundleError(id)
+			return false, false, existingBundleError(id)
 		}
 
 		// PENDING is reserved in the API; if it is returned, wait for UPLOADED.
-		return current.bundle.State != management.CABundleStatePENDING, nil
+		return current.bundle.State != management.CABundleStatePENDING, false, nil
 	}
 
-	return false, util.StatusOK(postResp, err, notFoundIsMissingCluster(id))
+	if serr := util.StatusOK(postResp, err, notFoundIsMissingCluster(id)); serr != nil {
+		return false, !rejected(postResp, err), serr
+	}
+
+	return false, false, nil
+}
+
+// rejected reports a 4xx other than 429: the API refused the upload, so no
+// attempt landed. Once the client gives up retrying, it returns an error
+// instead of a response.
+func rejected(resp *management.PostV2ClustersClusterIDCaBundleResponse, err error) bool {
+	if err != nil {
+		return false
+	}
+
+	code := resp.StatusCode()
+
+	return code >= http.StatusBadRequest && code < http.StatusInternalServerError && code != http.StatusTooManyRequests
 }
 
 func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -337,6 +361,8 @@ func conflictWithoutBundleError(id management.ClusterID) *util.SummaryWithDetail
 			"so another upload or removal may have run at the same time. Run terraform apply again.", id),
 	}
 }
+
+const savedAsTainted = "The resource is saved as tainted; the next apply removes the bundle if it is in place and uploads it again."
 
 func notFoundIsMissingCluster(id management.ClusterID) util.StatusOKOption {
 	return func(code int) (bool, *util.SummaryWithDetailError) {

@@ -63,6 +63,11 @@ type fakeAPI struct {
 	conflictWithoutBundle bool
 	// pendingGETs keeps the bundle PENDING for that many more GETs.
 	pendingGETs int
+	// lostPostResponses makes every POST land the bundle but answer 503 with
+	// Retry-After: 0, so the HTTP client retries at once and gives up.
+	lostPostResponses bool
+	// rejectPost makes the next POST answer 400.
+	rejectPost bool
 
 	posts, deletes int
 }
@@ -150,6 +155,24 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 	require.NoError(f.t, err)
 	var upload management.CABundleUpload
 	require.NoError(f.t, json.Unmarshal(body, &upload))
+
+	if f.lostPostResponses {
+		if f.bundle == nil {
+			f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: upload.CaBundle}
+		}
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusServiceUnavailable)
+
+		return
+	}
+
+	if f.rejectPost {
+		f.rejectPost = false
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("invalid CA bundle"))
+
+		return
+	}
 
 	if f.acceptThenFailPost {
 		f.acceptThenFailPost = false
@@ -283,6 +306,118 @@ func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
 
 	posts, _ := f.counts()
 	require.Equal(t, 2, posts, "the HTTP client retried the POST")
+}
+
+// TestMTLSCABundleLostPostResponses covers a POST that lands while every
+// response is lost until the HTTP client gives up: Create saves the resource
+// as tainted, so the next apply removes the bundle and uploads it again.
+func TestMTLSCABundleLostPostResponses(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.lostPostResponses = true })
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`(?s)giving up after \d+ attempt.*saved as tainted`),
+		},
+		resource.TestStep{
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.lostPostResponses = false }) },
+			Config:    bundleConfig(ca1),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+				notTainted,
+				func(*terraform.State) error {
+					_, deletes := f.counts()
+					require.Equal(t, 1, deletes, "the bundle the lost POST uploaded was removed before uploading again")
+
+					return nil
+				},
+			),
+		},
+	)
+}
+
+// TestMTLSCABundleLostPostResponsesThenDestroy covers giving up after lost
+// POST responses: destroy removes the bundle the POST uploaded.
+func TestMTLSCABundleLostPostResponsesThenDestroy(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.lostPostResponses = true })
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{APIServiceURL: url, APIKey: testutil.UnusedAPIKey}, resource.TestCase{
+		Steps: []resource.TestStep{{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`saved as tainted`),
+		}},
+		CheckDestroy: func(*terraform.State) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.bundle != nil {
+				return fmt.Errorf("destroy left the bundle in place: %s", f.bundle.State)
+			}
+
+			return nil
+		},
+	})
+}
+
+// TestMTLSCABundleConflictUnreadable covers a retried POST that gets 409
+// after an earlier attempt landed, and a GET that then fails: the 409 may be
+// this upload, so Create saves the resource as tainted.
+func TestMTLSCABundleConflictUnreadable(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.acceptThenFailPost, f.unauthorizedGETs = true, 1 })
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`(?s)Unauthorized.*saved as tainted`),
+		},
+		resource.TestStep{
+			Config: bundleConfig(ca1),
+			Check: resource.ComposeAggregateTestCheckFunc(
+				notTainted,
+				func(*terraform.State) error {
+					_, deletes := f.counts()
+					require.Equal(t, 1, deletes)
+
+					return nil
+				},
+			),
+		},
+	)
+}
+
+// TestMTLSCABundleRejectedPostSavesNothing covers a 400: the API refused the
+// upload, so Create saves nothing. A matching bundle installed afterwards is
+// adopted on the next apply rather than deleted as a tainted resource's.
+func TestMTLSCABundleRejectedPostSavesNothing(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.rejectPost = true })
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`Bad Request`),
+		},
+		resource.TestStep{
+			PreConfig: func() {
+				f.set(func(f *fakeAPI) {
+					f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca1}
+				})
+			},
+			Config: bundleConfig(ca1),
+			Check: func(*terraform.State) error {
+				_, deletes := f.counts()
+				require.Zero(t, deletes, "nothing was saved, so nothing was replaced")
+
+				return nil
+			},
+		},
+	)
 }
 
 // TestMTLSCABundleConflictWithoutBundle covers a 409 whose GET finds no
