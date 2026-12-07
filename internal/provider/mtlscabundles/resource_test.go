@@ -308,6 +308,29 @@ func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
 	require.Equal(t, 2, posts, "the HTTP client retried the POST")
 }
 
+// TestMTLSCABundleConflictAfterFailedRemoval covers a 409 whose GET shows the
+// same bundle in ERROR after a failed removal. The bundle is in place, as Read
+// treats it, so Create finishes at once instead of waiting for UPLOADED,
+// timing out, and saving a tainted resource whose replacement removes it.
+func TestMTLSCABundleConflictAfterFailedRemoval(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) {
+		f.bundle = &management.CABundle{State: management.CABundleStateERROR, CaBundle: ca1, ErrorMessage: ptr("removal failed")}
+	})
+
+	unitTest(t, url, resource.TestStep{
+		Config: bundleConfig(ca1),
+		Check: func(*terraform.State) error {
+			posts, deletes := f.counts()
+			require.Equal(t, 1, posts)
+			require.Zero(t, deletes, "the bundle in place was adopted, not replaced")
+
+			return nil
+		},
+	})
+}
+
 // TestMTLSCABundleLostPostResponses covers a POST that lands while every
 // response is lost until the HTTP client gives up: Create saves the resource
 // as tainted, so the next apply removes the bundle and uploads it again.

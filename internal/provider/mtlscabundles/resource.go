@@ -162,7 +162,7 @@ func (r *mtlsCABundleResource) upload(ctx context.Context, id management.Cluster
 			return false, conflictWithoutBundleError(id)
 		}
 
-		if !sameBundle(current.bundle.CaBundle, bundle) {
+		if !current.holds(bundle) {
 			return false, existingBundleError(id)
 		}
 
@@ -216,7 +216,7 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 	// apply's upload gets 409 and says to import it. Import has no stored
 	// bundle and adopts the one in place.
 	if current.absent() ||
-		(!state.CABundle.IsNull() && !sameBundle(current.bundle.CaBundle, state.CABundle.ValueString())) {
+		(!state.CABundle.IsNull() && !current.holds(state.CABundle.ValueString())) {
 		resp.State.RemoveResource(ctx)
 
 		return
@@ -286,7 +286,7 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 
 	// DELETE removes whatever bundle the group has, so leave a bundle that
 	// someone else uploaded alone.
-	if !sameBundle(current.bundle.CaBundle, state.CABundle.ValueString()) {
+	if !current.holds(state.CABundle.ValueString()) {
 		resp.Diagnostics.AddWarning("A different mTLS CA bundle is in place",
 			fmt.Sprintf("The workspace group of cluster %s has a different CA bundle from the one this resource uploaded, so Terraform left it in place "+
 				"and removed the resource from state. To manage that bundle, import it: terraform import ADDRESS %s", id, id))

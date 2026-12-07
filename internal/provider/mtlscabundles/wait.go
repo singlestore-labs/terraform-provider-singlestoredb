@@ -74,22 +74,31 @@ func stopOnAuth(o observation) (outcome, error) {
 	return keepPolling, nil
 }
 
-// sameBundle compares exactly first because the API echoes the bundle byte
-// for byte; the certificate comparison guards against normalization.
-func sameBundle(a, b string) bool {
-	return a == b || sameCertificates(a, b)
+// holds reports whether want is in place. It is the one test Read, Delete,
+// the 409 check, and the upload wait share, because the API reuses ERROR for
+// opposite outcomes: a failed upload leaves an empty bundle (absent), and a
+// failed removal leaves the bundle in place. The exact comparison comes first
+// because the API echoes the bundle byte for byte; the certificate comparison
+// guards against normalization.
+func (o observation) holds(want string) bool {
+	if o.bundle == nil || o.absent() {
+		return false
+	}
+
+	return o.bundle.CaBundle == want || sameCertificates(o.bundle.CaBundle, want)
 }
 
-// uploaded is the upload wait: done once GET returns the uploaded bundle.
+// uploaded is the upload wait: done once want is in place. PENDING is
+// reserved in the API; if it is returned, the upload is still running.
 // Anything else keeps polling until the timeout, including 404 while the
-// upload is in progress and ERROR, which can be left by an earlier attempt.
+// upload is in progress and an empty ERROR left by a failed attempt.
 func uploaded(want string) func(observation) (outcome, error) {
 	return func(o observation) (outcome, error) {
 		if out, err := stopOnAuth(o); err != nil {
 			return out, err
 		}
 
-		if o.bundle != nil && o.bundle.State == management.CABundleStateUPLOADED && sameBundle(o.bundle.CaBundle, want) {
+		if o.holds(want) && o.bundle.State != management.CABundleStatePENDING {
 			return succeeded, nil
 		}
 
