@@ -630,18 +630,24 @@ func TestMTLSCABundleDrift(t *testing.T) {
 				},
 				RefreshState:       true,
 				ExpectNonEmptyPlan: true,
-				Check:              resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", other),
-			},
-			resource.TestStep{
-				// The plan replaces the other bundle with the configured one.
-				Config: bundleConfig(ca1),
-				Check: func(*terraform.State) error {
-					require.Equal(t, ca1, f.bundle.CaBundle)
+				Check: func(s *terraform.State) error {
+					if _, ok := s.RootModule().Resources[resourceAddress]; ok {
+						return fmt.Errorf("%s is still in state", resourceAddress)
+					}
 
 					return nil
 				},
 			},
+			resource.TestStep{
+				// The bundle Terraform did not upload is left in place.
+				Config:      bundleConfig(ca1),
+				ExpectError: regexp.MustCompile(`(?s)already has an mTLS CA bundle.*terraform import`),
+			},
 		)
+
+		_, deletes := f.counts()
+		require.Zero(t, deletes)
+		require.Equal(t, other, f.bundle.CaBundle)
 	})
 }
 

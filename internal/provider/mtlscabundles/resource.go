@@ -113,12 +113,22 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 	}
 
 	plan.ID = types.StringValue(id.String())
-	landed, mayHaveLanded, serr := r.upload(ctx, id, bundle)
+	mayHaveLanded, serr := r.upload(ctx, id, bundle)
+	if serr == nil {
+		if werr := poll(ctx, uploadTimeout, r.observer(id), uploaded(bundle)); werr != nil {
+			// The upload may still land.
+			mayHaveLanded = true
+			serr = &util.SummaryWithDetailError{
+				Summary: fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id),
+				Detail:  werr.Error() + ".",
+			}
+		}
+	}
+
 	if serr != nil {
 		// Without state, an upload that landed is left in place even after
 		// the resource is removed from config, so save it as tainted.
 		if mayHaveLanded {
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, []byte("true"))...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 			serr.Detail += "\n\n" + savedAsTainted
 		}
@@ -127,56 +137,43 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	if !landed {
-		_, werr := poll(ctx, uploadTimeout, r.observer(id), uploaded(bundle))
-		if werr != nil {
-			// The upload may still land.
-			resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, []byte("true"))...)
-			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-			resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id), werr.Error()+". "+savedAsTainted)
-
-			return
-		}
-	}
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// upload sends POST. The first result reports whether the bundle is already
-// in place: the shared HTTP client retries a POST after 5xx, 429, or a network
-// error, so a retry gets 409 once an earlier attempt has landed. On error, the
-// second reports whether an attempt may have been accepted anyway: the client
-// gives up after its retries without knowing whether any of them landed.
-func (r *mtlsCABundleResource) upload(ctx context.Context, id management.ClusterID, bundle string) (bool, bool, *util.SummaryWithDetailError) {
+// upload sends POST. On error, it reports whether an attempt may have been
+// accepted anyway: the shared HTTP client retries a POST after 5xx, 429, or a
+// network error, and gives up without knowing whether any attempt landed. For
+// the same reason, a 409 whose GET shows this bundle is a retry after an
+// earlier attempt landed; Create's wait then confirms it is UPLOADED.
+func (r *mtlsCABundleResource) upload(ctx context.Context, id management.ClusterID, bundle string) (bool, *util.SummaryWithDetailError) {
 	postResp, err := r.PostV2ClustersClusterIDCaBundleWithResponse(ctx, id, management.CABundleUpload{CaBundle: bundle})
 	if err == nil && postResp.StatusCode() == http.StatusConflict {
 		current, serr := r.read(ctx, id)
 		if serr != nil {
 			// The 409 may have come from a retry after this upload landed.
 			// Read drops the resource if a different bundle is in place.
-			return false, true, serr
+			return true, serr
 		}
 
 		// A POST during an upload is accepted, so a 409 with nothing in place
 		// means a removal ran between POST and GET; importing would find
 		// nothing.
 		if current.absent() {
-			return false, false, conflictWithoutBundleError(id)
+			return false, conflictWithoutBundleError(id)
 		}
 
 		if !sameBundle(current.bundle.CaBundle, bundle) {
-			return false, false, existingBundleError(id)
+			return false, existingBundleError(id)
 		}
 
-		// PENDING is reserved in the API; if it is returned, wait for UPLOADED.
-		return current.bundle.State != management.CABundleStatePENDING, false, nil
+		return false, nil
 	}
 
 	if serr := util.StatusOK(postResp, err, notFoundIsMissingCluster(id)); serr != nil {
-		return false, !rejected(postResp, err), serr
+		return !rejected(postResp, err), serr
 	}
 
-	return false, false, nil
+	return false, nil
 }
 
 // rejected reports a 4xx other than 429: the API refused the upload, so no
@@ -214,45 +211,29 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 	}
 
 	// Removed outside Terraform, a failed upload, or the cluster is gone.
-	if current.absent() {
+	// A different bundle is dropped too rather than copied into state, so
+	// Delete never removes a bundle this resource did not upload; the next
+	// apply's upload gets 409 and says to import it. Import has no stored
+	// bundle and adopts the one in place.
+	if current.absent() ||
+		(!state.CABundle.IsNull() && !sameBundle(current.bundle.CaBundle, state.CABundle.ValueString())) {
 		resp.State.RemoveResource(ctx)
 
 		return
 	}
 
-	unconfirmed, diags := req.Private.GetKey(ctx, unconfirmedKey)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	if unconfirmed != nil {
-		// Copying a different bundle into state would let Delete remove a
-		// bundle this resource never uploaded, such as one a 409 found.
-		// Without the resource, the next apply's upload gets 409 and reports
-		// the existing bundle.
-		if !sameBundle(current.bundle.CaBundle, state.CABundle.ValueString()) {
-			resp.State.RemoveResource(ctx)
-
-			return
-		}
-
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, nil)...)
-	}
-
 	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, current.bundle.CaBundle))...)
 }
 
-// refreshedModel copies the API bundle into state. It keeps the stored
-// ca_bundle when the API's holds the same certificates, and the stored
-// cluster_id when it spells the same UUID. keepEquivalentState already
-// prevents a replacement; keeping the values here also keeps -refresh-only
-// from reporting them as changed outside Terraform. Import has no stored
-// values.
+// refreshedModel keeps the stored ca_bundle, which Read has checked holds the
+// API's certificates, and the stored cluster_id when it spells the same UUID.
+// keepEquivalentState already prevents a replacement; keeping the values here
+// also keeps -refresh-only from reporting them as changed outside Terraform.
+// Import has no stored values.
 func refreshedModel(id management.ClusterID, prior mtlsCABundleResourceModel, bundle string) mtlsCABundleResourceModel {
-	caBundle := types.StringValue(bundle)
-	if sameCertificates(prior.CABundle.ValueString(), bundle) {
-		caBundle = prior.CABundle
+	caBundle := prior.CABundle
+	if caBundle.IsNull() {
+		caBundle = types.StringValue(bundle)
 	}
 
 	clusterID := types.StringValue(id.String())
@@ -320,20 +301,24 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	if _, werr := poll(ctx, removalTimeout, r.observer(id), removed); werr != nil {
+	if werr := poll(ctx, removalTimeout, r.observer(id), removed); werr != nil {
 		resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the removal of the mTLS CA bundle of cluster %s", id), werr.Error())
 	}
 }
 
-// read sends one GET and returns 404 or a readable 200; anything else is an
-// error.
+// read sends one GET. Anything but 404 or a readable 200 is an error, and the
+// observation is filled in either way for the waits.
 func (r *mtlsCABundleResource) read(ctx context.Context, id management.ClusterID) (observation, *util.SummaryWithDetailError) {
 	getResp, err := r.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if serr := util.StatusOK(getResp, err, util.ReturnNilOnNotFound); serr != nil {
-		return observation{}, serr
+	if err != nil {
+		return observation{err: err}, util.StatusOK(getResp, err)
 	}
 
 	o := observation{status: getResp.StatusCode(), bundle: getResp.JSON200}
+	if serr := util.StatusOK(getResp, nil, util.ReturnNilOnNotFound); serr != nil {
+		return o, serr
+	}
+
 	if o.status == http.StatusOK && o.bundle == nil {
 		return o, unreadableResponse(id, getResp.HTTPResponse)
 	}
@@ -343,7 +328,9 @@ func (r *mtlsCABundleResource) read(ctx context.Context, id management.ClusterID
 
 func (r *mtlsCABundleResource) observer(id management.ClusterID) func(context.Context) observation {
 	return func(ctx context.Context) observation {
-		return observe(ctx, r.ClientWithResponsesInterface, id)
+		o, _ := r.read(ctx, id)
+
+		return o
 	}
 }
 
@@ -383,10 +370,6 @@ func conflictWithoutBundleError(id management.ClusterID) *util.SummaryWithDetail
 			"so another upload or removal may have run at the same time. Run terraform apply again.", id),
 	}
 }
-
-// unconfirmedKey marks, in private state, a resource saved after an upload
-// that may not have landed, until Read finds its bundle in place.
-const unconfirmedKey = "unconfirmed_upload"
 
 const savedAsTainted = "The resource is saved as tainted; the next apply removes the bundle if it is in place and uploads it again."
 

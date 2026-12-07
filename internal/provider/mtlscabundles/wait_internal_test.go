@@ -99,7 +99,7 @@ func TestPoll(t *testing.T) {
 
 	t.Run("succeeds", func(t *testing.T) {
 		n := 0
-		last, err := poll(t.Context(), time.Second,
+		err := poll(t.Context(), time.Second,
 			func(context.Context) observation {
 				n++
 				if n < 3 {
@@ -111,18 +111,17 @@ func TestPoll(t *testing.T) {
 			uploaded("bundle-A"))
 		require.NoError(t, err)
 		require.Equal(t, 3, n)
-		require.Equal(t, "bundle-A", last.bundle.CaBundle)
 	})
 
 	t.Run("fails with the decision error", func(t *testing.T) {
-		_, err := poll(t.Context(), time.Second,
+		err := poll(t.Context(), time.Second,
 			func(context.Context) observation { return unauthorized },
 			removed)
 		require.ErrorIs(t, err, errAuth)
 	})
 
 	t.Run("times out with the last observation", func(t *testing.T) {
-		_, err := poll(t.Context(), 20*time.Millisecond,
+		err := poll(t.Context(), 20*time.Millisecond,
 			func(context.Context) observation { return ok200(management.CABundleStateERROR, "", "bad cert") },
 			keep)
 		require.ErrorContains(t, err, "timed out after 20ms; last observed: HTTP 200, state ERROR, 0-byte bundle, error: bad cert")
@@ -130,7 +129,7 @@ func TestPoll(t *testing.T) {
 
 	t.Run("a request cut off by the deadline does not replace the last observation", func(t *testing.T) {
 		n := 0
-		_, err := poll(t.Context(), 50*time.Millisecond,
+		err := poll(t.Context(), 50*time.Millisecond,
 			func(ctx context.Context) observation {
 				n++
 				if n == 1 {
@@ -146,7 +145,7 @@ func TestPoll(t *testing.T) {
 
 	t.Run("canceled", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		_, err := poll(ctx, time.Minute,
+		err := poll(ctx, time.Minute,
 			func(context.Context) observation {
 				cancel()
 

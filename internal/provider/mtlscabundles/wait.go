@@ -55,15 +55,6 @@ func (o observation) absent() bool {
 	return o.status == http.StatusNotFound || (o.bundle != nil && o.bundle.CaBundle == "")
 }
 
-func observe(ctx context.Context, c management.ClientWithResponsesInterface, id management.ClusterID) observation {
-	resp, err := c.GetV2ClustersClusterIDCaBundleWithResponse(ctx, id)
-	if err != nil {
-		return observation{err: err}
-	}
-
-	return observation{status: resp.StatusCode(), bundle: resp.JSON200}
-}
-
 type outcome int
 
 const (
@@ -119,14 +110,14 @@ func removed(o observation) (outcome, error) {
 	return keepPolling, nil
 }
 
-// poll observes until decide succeeds or fails, or timeout elapses, and
-// returns the last completed observation.
+// poll observes until decide succeeds or fails, or timeout elapses. Errors
+// include the last completed observation.
 func poll(
 	ctx context.Context,
 	timeout time.Duration,
 	observe func(context.Context) observation,
 	decide func(observation) (outcome, error),
-) (observation, error) {
+) error {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -142,9 +133,9 @@ func poll(
 		out, err := decide(last)
 		switch out {
 		case succeeded:
-			return last, nil
+			return nil
 		case failed:
-			return last, err
+			return err
 		case keepPolling:
 		}
 
@@ -154,10 +145,10 @@ func poll(
 	}
 
 	if ctx.Err() != nil {
-		return last, fmt.Errorf("the wait was canceled (%w); last observed: %s", ctx.Err(), last)
+		return fmt.Errorf("the wait was canceled (%w); last observed: %s", ctx.Err(), last)
 	}
 
-	return last, fmt.Errorf("timed out after %s; last observed: %s", timeout, last)
+	return fmt.Errorf("timed out after %s; last observed: %s", timeout, last)
 }
 
 // sleep waits for d and reports whether ctx is still live.
