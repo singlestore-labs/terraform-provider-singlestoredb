@@ -118,6 +118,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		// Without state, an upload that landed is left in place even after
 		// the resource is removed from config, so save it as tainted.
 		if mayHaveLanded {
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, []byte("true"))...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 			serr.Detail += "\n\n" + savedAsTainted
 		}
@@ -130,6 +131,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		_, werr := poll(ctx, uploadTimeout, r.observer(id), uploaded(bundle))
 		if werr != nil {
 			// The upload may still land.
+			resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, []byte("true"))...)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 			resp.Diagnostics.AddError(fmt.Sprintf("Failed to wait for the mTLS CA bundle of cluster %s", id), werr.Error()+". "+savedAsTainted)
 
@@ -151,7 +153,7 @@ func (r *mtlsCABundleResource) upload(ctx context.Context, id management.Cluster
 		current, serr := r.read(ctx, id)
 		if serr != nil {
 			// The 409 may have come from a retry after this upload landed.
-			// Saving is safe: Delete removes only a bundle matching ca_bundle.
+			// Read drops the resource if a different bundle is in place.
 			return false, true, serr
 		}
 
@@ -216,6 +218,26 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 		resp.State.RemoveResource(ctx)
 
 		return
+	}
+
+	unconfirmed, diags := req.Private.GetKey(ctx, unconfirmedKey)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if unconfirmed != nil {
+		// Copying a different bundle into state would let Delete remove a
+		// bundle this resource never uploaded, such as one a 409 found.
+		// Without the resource, the next apply's upload gets 409 and reports
+		// the existing bundle.
+		if !sameBundle(current.bundle.CaBundle, state.CABundle.ValueString()) {
+			resp.State.RemoveResource(ctx)
+
+			return
+		}
+
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, unconfirmedKey, nil)...)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, current.bundle.CaBundle))...)
@@ -361,6 +383,10 @@ func conflictWithoutBundleError(id management.ClusterID) *util.SummaryWithDetail
 			"so another upload or removal may have run at the same time. Run terraform apply again.", id),
 	}
 }
+
+// unconfirmedKey marks, in private state, a resource saved after an upload
+// that may not have landed, until Read finds its bundle in place.
+const unconfirmedKey = "unconfirmed_upload"
 
 const savedAsTainted = "The resource is saved as tainted; the next apply removes the bundle if it is in place and uploads it again."
 

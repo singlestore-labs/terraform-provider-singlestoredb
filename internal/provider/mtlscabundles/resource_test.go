@@ -390,6 +390,60 @@ func TestMTLSCABundleConflictUnreadable(t *testing.T) {
 	)
 }
 
+// TestMTLSCABundleUnconfirmedCreateLeavesOtherBundle covers a create saved
+// as tainted while a different bundle is in place: refresh must not copy
+// that bundle into state, or the replacement would delete it. The resource
+// is dropped instead, and the next upload reports the existing bundle.
+func TestMTLSCABundleUnconfirmedCreateLeavesOtherBundle(t *testing.T) {
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	ca2, _ := mtlscabundles.NewTestCAPEM(t, "ca-2")
+	other := func() *management.CABundle {
+		return &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca2}
+	}
+
+	for name, tc := range map[string]struct {
+		setup         func(f *fakeAPI)
+		beforeReapply func(f *fakeAPI)
+	}{
+		"409 whose GET fails": {
+			setup: func(f *fakeAPI) { f.bundle, f.unauthorizedGETs = other(), 1 },
+		},
+		"lost POST responses": {
+			setup:         func(f *fakeAPI) { f.bundle, f.lostPostResponses = other(), true },
+			beforeReapply: func(f *fakeAPI) { f.lostPostResponses = false },
+		},
+		"upload timeout, then another bundle lands": {
+			setup:         func(f *fakeAPI) { f.landAfter = 1 << 30 },
+			beforeReapply: func(f *fakeAPI) { f.inFlight, f.bundle = nil, other() },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, url := startFake(t)
+			f.set(tc.setup)
+
+			unitTest(t, url,
+				resource.TestStep{
+					Config:      bundleConfig(ca1),
+					ExpectError: regexp.MustCompile(`saved as tainted`),
+				},
+				resource.TestStep{
+					PreConfig: func() {
+						if tc.beforeReapply != nil {
+							f.set(tc.beforeReapply)
+						}
+					},
+					Config:      bundleConfig(ca1),
+					ExpectError: regexp.MustCompile(`already has an mTLS CA bundle`),
+				},
+			)
+
+			_, deletes := f.counts()
+			require.Zero(t, deletes)
+			require.Equal(t, ca2, f.bundle.CaBundle)
+		})
+	}
+}
+
 // TestMTLSCABundleRejectedPostSavesNothing covers a 400: the API refused the
 // upload, so Create saves nothing. A matching bundle installed afterwards is
 // adopted on the next apply rather than deleted as a tainted resource's.
