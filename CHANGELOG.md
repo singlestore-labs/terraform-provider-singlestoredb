@@ -15,6 +15,8 @@
 ### Added
 
 - `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it.
+- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN.
+- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group.
 
 ### Build
 
