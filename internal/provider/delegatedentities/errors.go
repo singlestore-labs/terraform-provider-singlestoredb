@@ -22,6 +22,16 @@ func parseClusterID(raw string) (management.ClusterID, *util.SummaryWithDetailEr
 	return id, nil
 }
 
+func findDelegatedEntity(entities []management.DelegatedEntity, entity string) (management.DelegatedEntity, bool) {
+	for _, item := range entities {
+		if item.Entity == entity {
+			return item, true
+		}
+	}
+
+	return management.DelegatedEntity{}, false
+}
+
 // delegatedEntityAPIError wraps util.StatusOK with clearer guidance for
 // workload-identity-specific status codes (409 and 403).
 func delegatedEntityAPIError(resp util.StatusCoder, err error, opts ...util.StatusOKOption) *util.SummaryWithDetailError {
