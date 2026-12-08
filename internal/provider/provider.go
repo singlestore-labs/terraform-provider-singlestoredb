@@ -208,6 +208,7 @@ func (p *singlestoreProvider) Resources(_ context.Context) []func() resource.Res
 		projects.NewResource,
 		sql.NewResource,
 		clusters.NewResource,
+		delegatedentities.NewResource,
 	}
 }
 

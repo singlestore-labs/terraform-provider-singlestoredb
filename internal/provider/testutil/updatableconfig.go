@@ -145,6 +145,10 @@ func (uc UpdatableConfig) WithClusterIdentityDataSource(name string) AttributeSe
 	return withAttribute(uc, config.DataSourceTypeName, []string{dataSourceTypeName(delegatedentities.DataSourceIdentityName), name})
 }
 
+func (uc UpdatableConfig) WithDelegatedEntityResource(name string) AttributeSetter {
+	return withAttribute(uc, config.ResourceTypeName, []string{resourceTypeName(delegatedentities.ResourceName), name})
+}
+
 func (uc UpdatableConfig) WithSQLQueryDataSource(sqlQueryName string) AttributeSetter {
 	return withAttribute(uc, config.DataSourceTypeName, []string{dataSourceTypeName(sql.DataSourceName), sqlQueryName})
 }

@@ -52,6 +52,7 @@ var (
 	ClustersListDataSource           = mustRead("data-sources/singlestoredb_clusters/data-source.tf")
 	ClustersResource                 = mustRead("resources/singlestoredb_cluster/resource.tf")
 	ClusterIdentityDataSource        = mustRead("data-sources/singlestoredb_cluster_identity/data-source.tf")
+	DelegatedEntityResource          = mustRead("resources/singlestoredb_delegated_entity/resource.tf")
 	WorkspaceWithSQLResource         = mustRead("resources/singlestoredb_workspace_with_sql/resource.tf")
 )
 
