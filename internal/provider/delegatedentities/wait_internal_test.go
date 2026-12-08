@@ -14,6 +14,45 @@ import (
 
 const testWaitEntity = "arn:aws:iam::123456789012:role/singlestore-s3-ro"
 
+func TestParseImportID(t *testing.T) {
+	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
+
+	t.Run("splits on first slash preserving role path", func(t *testing.T) {
+		roleWithPath := "arn:aws:iam::123456789012:role/service-role/team/singlestore-s3-ro"
+		gotID, gotRawID, gotEntity, err := parseImportID(clusterID.String() + "/" + roleWithPath)
+		require.Nil(t, err)
+		require.Equal(t, clusterID, gotID)
+		require.Equal(t, clusterID.String(), gotRawID)
+		require.Equal(t, roleWithPath, gotEntity)
+	})
+
+	t.Run("preserves uppercase cluster ID formatting", func(t *testing.T) {
+		upperID := "AABBCCDD-EEFF-1234-5678-90ABCDEF1234"
+		gotID, gotRawID, gotEntity, err := parseImportID(upperID + "/" + testWaitEntity)
+		require.Nil(t, err)
+		require.Equal(t, clusterID, gotID)
+		require.Equal(t, upperID, gotRawID)
+		require.Equal(t, testWaitEntity, gotEntity)
+	})
+
+	t.Run("rejects missing slash", func(t *testing.T) {
+		_, _, _, err := parseImportID(clusterID.String())
+		require.NotNil(t, err)
+		require.Contains(t, err.Summary, "Invalid import ID")
+	})
+
+	t.Run("rejects empty entity", func(t *testing.T) {
+		_, _, _, err := parseImportID(clusterID.String() + "/")
+		require.NotNil(t, err)
+	})
+
+	t.Run("rejects invalid UUID", func(t *testing.T) {
+		_, _, _, err := parseImportID("not-a-uuid/arn:aws:iam::123456789012:role/test")
+		require.NotNil(t, err)
+		require.Contains(t, err.Detail, "not a valid UUID")
+	})
+}
+
 func TestDelegatedEntityResponseErrorDecisionTable(t *testing.T) {
 	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
 	emptyList := []management.DelegatedEntity{}

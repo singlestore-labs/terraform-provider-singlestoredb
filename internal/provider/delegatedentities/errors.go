@@ -22,6 +22,34 @@ func parseClusterID(raw string) (management.ClusterID, *util.SummaryWithDetailEr
 	return id, nil
 }
 
+// parseImportID splits an import ID of the form "<cluster_id>/<entity>" on the
+// first slash only, because AWS IAM role ARNs contain slashes in the role path.
+// It returns both the parsed UUID and the raw cluster ID string so callers can
+// preserve the user's original formatting in state.
+func parseImportID(raw string) (management.ClusterID, string, string, *util.SummaryWithDetailError) {
+	clusterIDStr, entity, ok := strings.Cut(raw, "/")
+	if !ok || clusterIDStr == "" || entity == "" {
+		return management.ClusterID{}, "", "", &util.SummaryWithDetailError{
+			Summary: "Invalid import ID",
+			Detail:  fmt.Sprintf("Expected import ID in the format '<cluster_id>/<entity>', got %q.", raw),
+		}
+	}
+
+	clusterID, err := parseClusterID(clusterIDStr)
+	if err != nil {
+		return management.ClusterID{}, "", "", &util.SummaryWithDetailError{
+			Summary: "Invalid import ID",
+			Detail:  fmt.Sprintf("The cluster ID prefix in %q is not a valid UUID: %s", raw, err.Detail),
+		}
+	}
+
+	return clusterID, clusterIDStr, entity, nil
+}
+
+func formatResourceID(clusterID, entity string) string {
+	return fmt.Sprintf("%s/%s", clusterID, entity)
+}
+
 func findDelegatedEntity(entities []management.DelegatedEntity, entity string) (management.DelegatedEntity, bool) {
 	for _, item := range entities {
 		if item.Entity == entity {

@@ -210,6 +210,7 @@ func (p *singlestoreProvider) Resources(_ context.Context) []func() resource.Res
 		sql.NewResource,
 		clusters.NewResource,
 		mtlscabundles.NewResource,
+		delegatedentities.NewResource,
 	}
 }
 
