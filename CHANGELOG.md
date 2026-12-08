@@ -5,8 +5,8 @@
 
 ### Added
 
-- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN.
-- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group.
+- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN (#161).
+- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
 
 ## v0.2.0 - 2026-11-19
 
