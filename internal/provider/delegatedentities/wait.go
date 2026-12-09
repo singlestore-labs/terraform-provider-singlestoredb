@@ -13,9 +13,9 @@ import (
 
 const pollGrace = 30 * time.Second
 
-// delegatedEntityNotFoundGrace is how long a post-create wait tolerates
-// consecutive 404 responses before failing fast. It is a variable so tests can
-// shorten it.
+// delegatedEntityNotFoundGrace is how long Read and post-create waits tolerate
+// consecutive 404 responses before concluding the cluster is gone. It is a
+// variable so tests can shorten it.
 var delegatedEntityNotFoundGrace = time.Minute
 
 type notFoundTracker struct {
@@ -152,4 +152,66 @@ func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponse
 	}
 
 	return result, nil
+}
+
+// readDelegatedEntities fetches the cluster's delegated entities. If the API
+// returns 404, it retries for delegatedEntityNotFoundGrace before concluding
+// the cluster is genuinely deleted, so a transient 404 does not drop state and
+// orphan an existing registration. If another error occurs during the grace
+// window, that error is returned so Terraform preserves state.
+func readDelegatedEntities(ctx context.Context, c management.ClientWithResponsesInterface, clusterID management.ClusterID) (*management.GetV2ClustersClusterIDDelegatedEntitiesResponse, bool, *util.SummaryWithDetailError) {
+	listResp, err := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
+	if serr := delegatedEntityAPIError(listResp, err, util.ReturnNilOnNotFound); serr != nil {
+		return nil, false, serr
+	}
+
+	if listResp.StatusCode() != http.StatusNotFound {
+		return listResp, false, nil
+	}
+
+	notFound := newNotFoundTracker()
+	if notFound.notFound() {
+		return nil, true, nil
+	}
+
+	var confirmedResp *management.GetV2ClustersClusterIDDelegatedEntitiesResponse
+	var apiErr *util.SummaryWithDetailError
+	confirmedNotFound := false
+
+	pollErr := retry.RetryContext(ctx, delegatedEntityNotFoundGrace+pollGrace, func() *retry.RetryError {
+		resp, reqErr := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
+		if serr := delegatedEntityAPIError(resp, reqErr, util.ReturnNilOnNotFound); serr != nil {
+			apiErr = serr
+
+			return retry.NonRetryableError(serr)
+		}
+
+		if resp.StatusCode() == http.StatusNotFound {
+			if notFound.notFound() {
+				confirmedNotFound = true
+
+				return nil
+			}
+
+			return retry.RetryableError(fmt.Errorf("cluster %s not found (status %s)", clusterID, http.StatusText(http.StatusNotFound)))
+		}
+
+		confirmedResp = resp
+
+		return nil
+	})
+	if apiErr != nil {
+		return nil, false, apiErr
+	}
+	if confirmedNotFound {
+		return nil, true, nil
+	}
+	if pollErr != nil {
+		return nil, false, &util.SummaryWithDetailError{
+			Summary: fmt.Sprintf("Failed to read delegated entities for cluster %s", clusterID),
+			Detail:  pollErr.Error(),
+		}
+	}
+
+	return confirmedResp, false, nil
 }

@@ -125,16 +125,20 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 
 		return
 	}
-	if existingResp.JSON200 != nil {
-		if _, exists := findDelegatedEntity(*existingResp.JSON200, entity); exists {
-			resp.Diagnostics.AddError(
-				"Delegated entity already exists",
-				fmt.Sprintf("Delegated entity %q is already registered on cluster %s. Import it into Terraform state instead:\n\n"+
-					"  terraform import singlestoredb_delegated_entity.<name> %q", entity, rawClusterID, formatResourceID(rawClusterID, entity)),
-			)
+	if existingResp.JSON200 == nil {
+		uerr := unreadableDelegatedEntitiesError(clusterID, existingResp)
+		resp.Diagnostics.AddError(uerr.Summary, uerr.Detail)
 
-			return
-		}
+		return
+	}
+	if _, exists := findDelegatedEntity(*existingResp.JSON200, entity); exists {
+		resp.Diagnostics.AddError(
+			"Delegated entity already exists",
+			fmt.Sprintf("Delegated entity %q is already registered on cluster %s. Import it into Terraform state instead:\n\n"+
+				"  terraform import singlestoredb_delegated_entity.<name> %q", entity, rawClusterID, formatResourceID(rawClusterID, entity)),
+		)
+
+		return
 	}
 
 	postResp, err := r.PostV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID, management.DelegatedEntitiesAppend{
@@ -193,29 +197,22 @@ func (r *delegatedEntityResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	listResp, err := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
-	if serr := delegatedEntityAPIError(listResp, err, util.ReturnNilOnNotFound); serr != nil {
+	listResp, notFound, serr := readDelegatedEntities(ctx, r.ClientWithResponsesInterface, clusterID)
+	if serr != nil {
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
 
-	if listResp.StatusCode() == http.StatusNotFound {
+	if notFound {
 		resp.State.RemoveResource(ctx)
 
 		return
 	}
 
 	if listResp.JSON200 == nil {
-		contentType := ""
-		if listResp.HTTPResponse != nil {
-			contentType = listResp.HTTPResponse.Header.Get("Content-Type")
-		}
-		resp.Diagnostics.AddError(
-			"Delegated entity read returned an unreadable response",
-			fmt.Sprintf("GET /v2/clusters/%s/delegatedEntities returned status code OK without a JSON list (Content-Type %q). Try again later.",
-				clusterID, contentType),
-		)
+		uerr := unreadableDelegatedEntitiesError(clusterID, listResp)
+		resp.Diagnostics.AddError(uerr.Summary, uerr.Detail)
 
 		return
 	}

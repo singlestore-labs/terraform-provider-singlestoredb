@@ -98,6 +98,14 @@ func delegatedEntityAPIError(resp util.StatusCoder, err error, opts ...util.Stat
 	}
 }
 
+func unreadableDelegatedEntitiesError(clusterID management.ClusterID, resp *management.GetV2ClustersClusterIDDelegatedEntitiesResponse) *util.SummaryWithDetailError {
+	return &util.SummaryWithDetailError{
+		Summary: "Delegated entity read returned an unreadable response",
+		Detail: fmt.Sprintf("GET /v2/clusters/%s/delegatedEntities returned status code OK without a JSON list (Content-Type %q). Try again later.",
+			clusterID, responseContentType(resp.HTTPResponse)),
+	}
+}
+
 func isAuthOrBillingForbidden(normalizedBody string) bool {
 	return strings.Contains(normalizedBody, "not authorized") ||
 		strings.Contains(normalizedBody, "access denied") ||
