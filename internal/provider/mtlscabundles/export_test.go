@@ -22,3 +22,10 @@ func NewTestCAPEM(t *testing.T, commonName string) (string, string) {
 
 	return newTestCAPEM(t, commonName)
 }
+
+// NewTestClientPEM returns a client certificate signed by the CA, and its private key.
+func NewTestClientPEM(t *testing.T, caCertPEM, caKeyPEM, commonName string) (string, string) {
+	t.Helper()
+
+	return newTestClientPEM(t, caCertPEM, caKeyPEM, commonName)
+}

@@ -1,6 +1,9 @@
 package mtlscabundles_test
 
 import (
+	"context"
+	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,7 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/cenkalti/backoff/v4"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclwrite"
@@ -848,12 +854,11 @@ func notTainted(s *terraform.State) error {
 	return nil
 }
 
-// Integration-test names for the database user that requires a client certificate.
+// Integration-test names for the database user that logs in with a client certificate.
 const (
 	mtlsUser        = "mtls_app"
-	mtlsUserSubject = "/CN=mtls-app"
-	// A client presents the certificate together with this password.
-	mtlsUserPassword = "MtlsApp-Passw0rd!"
+	mtlsUserCN      = "mtls-app"
+	mtlsUserSubject = "/CN=" + mtlsUserCN
 )
 
 // mtlsIntegrationConfig is a cluster with a CA bundle, followed by extra HCL.
@@ -890,8 +895,8 @@ func withoutOutputs(cfg string) string {
 	return string(file.Bytes())
 }
 
-// mtlsUserHCL creates, as admin, a user that requires a client certificate
-// issued by the bundle's CA with subject mtlsUserSubject.
+// mtlsUserHCL creates, as admin, a user with no password that can log in only
+// with a client certificate issued by the bundle's CA for mtlsUserSubject.
 var mtlsUserHCL = fmt.Sprintf(`
 resource "singlestoredb_sql_execute" "mtls_user" {
   depends_on = [singlestoredb_mtls_ca_bundle.this]
@@ -900,18 +905,19 @@ resource "singlestoredb_sql_execute" "mtls_user" {
   username = "admin"
   password = singlestoredb_cluster.this.admin_password
 
-  execute = "CREATE USER '%[1]s'@'%%' IDENTIFIED BY '%[2]s' REQUIRE SUBJECT '%[3]s'"
+  execute = "CREATE USER '%[1]s'@'%%' REQUIRE SUBJECT '%[2]s'"
   revert  = "DROP USER '%[1]s'@'%%'"
   query   = "SELECT user FROM information_schema.users WHERE user = '%[1]s'"
 }
-`, mtlsUser, mtlsUserPassword, mtlsUserSubject)
+`, mtlsUser, mtlsUserSubject)
 
 // TestMTLSCABundleResourceIntegration uploads, imports, and replaces a bundle
-// on a new cluster, then creates a user that requires a client certificate
+// on a new cluster, then logs in as a user that requires a client certificate
 // issued by the bundle's CA.
 func TestMTLSCABundleResourceIntegration(t *testing.T) {
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-1")
-	ca2, _ := mtlscabundles.NewTestCAPEM(t, "integration-ca-2")
+	ca2, ca2Key := mtlscabundles.NewTestCAPEM(t, "integration-ca-2")
+	clientCert, clientKey := mtlscabundles.NewTestClientPEM(t, ca2, ca2Key, mtlsUserCN)
 
 	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
 		APIKey: os.Getenv(providerconfig.EnvTestAPIKey),
@@ -935,8 +941,85 @@ func TestMTLSCABundleResourceIntegration(t *testing.T) {
 			},
 			{
 				Config: mtlsIntegrationConfig(ca2, mtlsUserHCL),
-				Check:  resource.TestCheckResourceAttr("singlestoredb_sql_execute.mtls_user", "query_results.#", "1"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("singlestoredb_sql_execute.mtls_user", "query_results.#", "1"),
+					mtlsClientCanConnect("singlestoredb_cluster.this", clientCert, clientKey),
+				),
 			},
 		},
 	})
+}
+
+// mtlsClientCanConnect logs in as mtlsUser with the client certificate and runs SELECT 1.
+// The cluster can take a minute to enforce a bundle after the upload is reported.
+// A TLS login without that certificate must be rejected.
+func mtlsClientCanConnect(clusterResource, certPEM, keyPEM string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		rs, ok := s.RootModule().Resources[clusterResource]
+		if !ok || rs.Primary == nil {
+			return fmt.Errorf("resource %s not in state", clusterResource)
+		}
+
+		endpoint := rs.Primary.Attributes["endpoint"]
+		if endpoint == "" {
+			return fmt.Errorf("endpoint was empty")
+		}
+
+		pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+		if err != nil {
+			return fmt.Errorf("parse client certificate: %w", err)
+		}
+
+		withCert := mysqlConfig(endpoint, &tls.Config{
+			Certificates: []tls.Certificate{pair},
+			MinVersion:   tls.VersionTLS12,
+		})
+		wait := backoff.NewExponentialBackOff()
+		wait.MaxElapsedTime = 2 * time.Minute
+		if err := backoff.Retry(func() error { return selectOne(withCert) }, wait); err != nil {
+			return fmt.Errorf("login with the client certificate: %w", err)
+		}
+
+		withoutCert := mysqlConfig(endpoint, &tls.Config{MinVersion: tls.VersionTLS12})
+		if err := selectOne(withoutCert); err == nil {
+			return fmt.Errorf("login without a client certificate succeeded")
+		}
+
+		return nil
+	}
+}
+
+func mysqlConfig(endpoint string, tlsConfig *tls.Config) *mysql.Config {
+	cfg := mysql.NewConfig()
+	cfg.User = mtlsUser
+	cfg.Net = "tcp"
+	cfg.Addr = endpoint
+	cfg.Timeout = 10 * time.Second
+	cfg.TLS = tlsConfig
+
+	return cfg
+}
+
+func selectOne(cfg *mysql.Config) error {
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return err
+	}
+
+	db := sql.OpenDB(connector)
+	defer db.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var one int
+	if err := db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+		return err
+	}
+
+	if one != 1 {
+		return fmt.Errorf("SELECT 1 returned %d", one)
+	}
+
+	return nil
 }

@@ -109,7 +109,7 @@ resource "tls_locally_signed_cert" "client" {
   allowed_uses          = ["client_auth", "digital_signature"]
 }
 
-// A database user that can log in only with a client certificate for this subject.
+// A database user with no password. It can log in only with a client certificate for this subject.
 resource "singlestoredb_sql_execute" "mtls_user" {
   depends_on = [singlestoredb_mtls_ca_bundle.this]
 
@@ -135,7 +135,7 @@ output "client_key_pem" {
 }
 ```
 
-To connect as `app`:
+Log in as `app` with the client certificate and key:
 
 ```shell
 terraform output -raw client_cert_pem > client.pem

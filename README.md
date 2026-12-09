@@ -118,7 +118,7 @@ Read the password from state or from the sensitive output in the example above.
 
 ### mTLS client certificates
 
-To require client certificates for database users, upload the CA that issued them with `singlestoredb_mtls_ca_bundle`, then create users with `REQUIRE SUBJECT`. The bundle applies to the whole workspace group:
+To require client certificates for database users, upload the CA that issued them with `singlestoredb_mtls_ca_bundle`, then create users with `REQUIRE SUBJECT`. They log in with a client certificate. The bundle applies to the whole workspace group:
 
 ```terraform
 resource "singlestoredb_mtls_ca_bundle" "this" {

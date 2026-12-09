@@ -19,7 +19,7 @@ This example creates a cluster, a private CA, the CA bundle, a client certificat
 
 {{ tffile "examples/resources/singlestoredb_mtls_ca_bundle_end_to_end/resource.tf" }}
 
-To connect as `app`:
+Log in as `app` with the client certificate and key:
 
 ```shell
 terraform output -raw client_cert_pem > client.pem
