@@ -254,3 +254,84 @@ func TestWaitForDelegatedEntity404GraceStopsBeforeTimeout(t *testing.T) {
 	require.GreaterOrEqual(t, calls.Load(), int32(2))
 	require.Less(t, time.Since(start), 10*time.Second)
 }
+
+func TestReadDelegatedEntitiesTransient404Recovers(t *testing.T) {
+	prev := delegatedEntityNotFoundGrace
+	delegatedEntityNotFoundGrace = 2 * time.Second
+	t.Cleanup(func() { delegatedEntityNotFoundGrace = prev })
+
+	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
+	var calls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+		w.Header().Add("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]`))
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	resp, notFound, serr := readDelegatedEntities(t.Context(), client, clusterID)
+	require.Nil(t, serr)
+	require.False(t, notFound)
+	require.NotNil(t, resp)
+	require.NotNil(t, resp.JSON200)
+	require.Len(t, *resp.JSON200, 1)
+	require.GreaterOrEqual(t, calls.Load(), int32(2))
+}
+
+func TestReadDelegatedEntitiesPersistent404ConfirmsNotFound(t *testing.T) {
+	prev := delegatedEntityNotFoundGrace
+	delegatedEntityNotFoundGrace = 600 * time.Millisecond
+	t.Cleanup(func() { delegatedEntityNotFoundGrace = prev })
+
+	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
+	var calls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	_, notFound, serr := readDelegatedEntities(t.Context(), client, clusterID)
+	require.Nil(t, serr)
+	require.True(t, notFound)
+	require.GreaterOrEqual(t, calls.Load(), int32(2))
+}
+
+func TestReadDelegatedEntities404FollowedByErrorPreservesState(t *testing.T) {
+	prev := delegatedEntityNotFoundGrace
+	delegatedEntityNotFoundGrace = 2 * time.Second
+	t.Cleanup(func() { delegatedEntityNotFoundGrace = prev })
+
+	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
+	var calls atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"message":"upstream failure"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	_, notFound, serr := readDelegatedEntities(t.Context(), client, clusterID)
+	require.NotNil(t, serr)
+	require.False(t, notFound)
+}

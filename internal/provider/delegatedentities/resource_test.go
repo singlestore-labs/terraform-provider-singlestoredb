@@ -588,3 +588,80 @@ func TestDelegatedEntityDeleteAlreadyAbsent(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegatedEntityCreatePrecheckUnreadable200FailsWithoutPost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method, "POST must not be called when precheck GET returns non-JSON 200")
+		w.Header().Add("Content-Type", "text/html")
+		_, err := w.Write([]byte("<html>gateway page</html>"))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:      examples.DelegatedEntityResource,
+				ExpectError: regexp.MustCompile("unreadable response"),
+			},
+		},
+	})
+}
+
+func TestDelegatedEntityReadTransient404PreservesState(t *testing.T) {
+	entity := testDelegatedEntity
+	createdAt := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	stored := []management.DelegatedEntity{}
+	injectOne404 := false
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			if injectOne404 {
+				injectOne404 = false
+				w.WriteHeader(http.StatusNotFound)
+
+				return
+			}
+			w.Header().Add("Content-Type", "application/json")
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodPost:
+			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
+			w.Header().Add("Content-Type", "application/json")
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodDelete:
+			stored = nil
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: examples.DelegatedEntityResource,
+			},
+			{
+				PreConfig: func() {
+					mu.Lock()
+					injectOne404 = true
+					mu.Unlock()
+				},
+				Config:   examples.DelegatedEntityResource,
+				PlanOnly: true,
+			},
+		},
+	})
+}
