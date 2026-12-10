@@ -2,6 +2,7 @@ package delegatedentities
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -175,14 +176,14 @@ func readDelegatedEntities(ctx context.Context, c management.ClientWithResponses
 	}
 
 	var confirmedResp *management.GetV2ClustersClusterIDDelegatedEntitiesResponse
-	var apiErr *util.SummaryWithDetailError
 	confirmedNotFound := false
 
-	pollErr := retry.RetryContext(ctx, delegatedEntityNotFoundGrace+pollGrace, func() *retry.RetryError {
-		resp, reqErr := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
-		if serr := delegatedEntityAPIError(resp, reqErr, util.ReturnNilOnNotFound); serr != nil {
-			apiErr = serr
+	pollCtx, cancel := context.WithTimeout(ctx, delegatedEntityNotFoundGrace+pollGrace)
+	defer cancel()
 
+	pollErr := retry.RetryContext(pollCtx, delegatedEntityNotFoundGrace+pollGrace, func() *retry.RetryError {
+		resp, reqErr := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(pollCtx, clusterID)
+		if serr := delegatedEntityAPIError(resp, reqErr, util.ReturnNilOnNotFound); serr != nil {
 			return retry.NonRetryableError(serr)
 		}
 
@@ -200,17 +201,22 @@ func readDelegatedEntities(ctx context.Context, c management.ClientWithResponses
 
 		return nil
 	})
-	if apiErr != nil {
-		return nil, false, apiErr
-	}
-	if confirmedNotFound {
-		return nil, true, nil
-	}
+	// Handle pollErr first: on an interrupted poll the callback-owned
+	// variables must not be read. pollErr already carries the API diagnostic
+	// when the callback returned a non-retryable error.
 	if pollErr != nil {
+		var apiDiag *util.SummaryWithDetailError
+		if errors.As(pollErr, &apiDiag) {
+			return nil, false, apiDiag
+		}
+
 		return nil, false, &util.SummaryWithDetailError{
 			Summary: fmt.Sprintf("Failed to read delegated entities for cluster %s", clusterID),
 			Detail:  pollErr.Error(),
 		}
+	}
+	if confirmedNotFound {
+		return nil, true, nil
 	}
 
 	return confirmedResp, false, nil
