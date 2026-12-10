@@ -386,6 +386,19 @@ func (r *workspaceGroupResource) Update(ctx context.Context, req resource.Update
 	}
 
 	id := uuid.MustParse(plan.ID.ValueString())
+	// Create returns while the workspace group is still PENDING, and a workspace
+	// group may also be PENDING during update windows. PATCH returns 500 on an
+	// uninitialized cluster, so wait until it is ACTIVE before sending the update.
+	// Provisioning may still be in progress, hence the creation timeout.
+	if _, werr := waitForWorkspaceGroupActive(ctx, r.ClientWithResponsesInterface, id, config.WorkspaceGroupCreationTimeout); werr != nil {
+		resp.Diagnostics.AddError(
+			werr.Summary,
+			werr.Detail,
+		)
+
+		return
+	}
+
 	workspaceGroupUpdateResponse, err := r.PatchV1WorkspaceGroupsWorkspaceGroupIDWithResponse(ctx, id,
 		management.WorkspaceGroupUpdate{
 			AdminPassword:  workspaceGroupPatchAdminPassword(plan, state),
@@ -665,9 +678,20 @@ func normalizeCloudProvider(provider management.CloudProvider) basetypes.StringV
 type waitCondition func(management.WorkspaceGroup) error
 
 func verifyStatusAndGetWorkspaceGroup(ctx context.Context, c management.ClientWithResponsesInterface, id management.WorkspaceGroupID, timeout time.Duration, conditions ...waitCondition) (management.WorkspaceGroup, *util.SummaryWithDetailError) {
-	result := management.WorkspaceGroup{}
+	allConditions := append([]waitCondition{
+		waitConditionConsistentState(management.WorkspaceGroupStateACTIVE, management.WorkspaceGroupStatePENDING),
+	}, conditions...)
 
-	workspaceGroupStateHistory := make([]management.WorkspaceGroupState, 0, config.WorkspaceGroupConsistencyThreshold)
+	return pollWorkspaceGroup(ctx, c, id, timeout, allConditions...)
+}
+
+func waitForWorkspaceGroupActive(ctx context.Context, c management.ClientWithResponsesInterface, id management.WorkspaceGroupID, timeout time.Duration) (management.WorkspaceGroup, *util.SummaryWithDetailError) {
+	// The API flaps between states, so a single ACTIVE reading is not enough.
+	return pollWorkspaceGroup(ctx, c, id, timeout, waitConditionConsistentState(management.WorkspaceGroupStateACTIVE))
+}
+
+func pollWorkspaceGroup(ctx context.Context, c management.ClientWithResponsesInterface, id management.WorkspaceGroupID, timeout time.Duration, conditions ...waitCondition) (management.WorkspaceGroup, *util.SummaryWithDetailError) {
+	result := management.WorkspaceGroup{}
 
 	if err := retry.RetryContext(ctx, timeout, func() *retry.RetryError {
 		workspaceGroup, err := c.GetV1WorkspaceGroupsWorkspaceGroupIDWithResponse(ctx, id, &management.GetV1WorkspaceGroupsWorkspaceGroupIDParams{})
@@ -679,28 +703,23 @@ func verifyStatusAndGetWorkspaceGroup(ctx context.Context, c management.ClientWi
 
 		if code := workspaceGroup.StatusCode(); code != http.StatusOK {
 			err := fmt.Errorf("failed to get workspace group %s: status code %s", id, http.StatusText(code))
+			if code == http.StatusUnauthorized || code == http.StatusForbidden {
+				return retry.NonRetryableError(err)
+			}
 
 			return retry.RetryableError(err)
 		}
 
-		workspaceGroupStateHistory = append(workspaceGroupStateHistory, workspaceGroup.JSON200.State)
+		if workspaceGroup.JSON200 == nil {
+			return retry.RetryableError(fmt.Errorf("failed to get workspace group %s: status code OK but empty JSON body", id))
+		}
 
 		if isFatalWorkspaceGroupState(workspaceGroup.JSON200.State) {
-			err := fmt.Errorf("workspace group %s create or update failed; %s", workspaceGroup.JSON200.WorkspaceGroupID, config.ContactSupportErrorDetail)
-
-			return retry.NonRetryableError(err)
+			return retry.NonRetryableError(fatalWorkspaceGroupStateError(*workspaceGroup.JSON200))
 		}
 
-		if !util.CheckLastN(workspaceGroupStateHistory, config.WorkspaceGroupConsistencyThreshold, management.WorkspaceGroupStateACTIVE, management.WorkspaceGroupStatePENDING) {
-			err = fmt.Errorf("workspace group %s state is %s but the Management API did not return the same state for the consequent %d iterations yet",
-				id, workspaceGroup.JSON200.State, config.WorkspaceGroupConsistencyThreshold,
-			)
-
-			return retry.RetryableError(err)
-		}
-
-		for _, c := range conditions {
-			if err := c(*workspaceGroup.JSON200); err != nil {
+		for _, cond := range conditions {
+			if err := cond(*workspaceGroup.JSON200); err != nil {
 				return retry.RetryableError(err)
 			}
 		}
@@ -716,6 +735,32 @@ func verifyStatusAndGetWorkspaceGroup(ctx context.Context, c management.ClientWi
 	}
 
 	return result, nil
+}
+
+func waitConditionConsistentState(states ...management.WorkspaceGroupState) waitCondition {
+	workspaceGroupStateHistory := make([]management.WorkspaceGroupState, 0, config.WorkspaceGroupConsistencyThreshold)
+
+	return func(w management.WorkspaceGroup) error {
+		workspaceGroupStateHistory = append(workspaceGroupStateHistory, w.State)
+
+		if !util.CheckLastN(workspaceGroupStateHistory, config.WorkspaceGroupConsistencyThreshold, states...) {
+			return fmt.Errorf("workspace group %s state is %s but the Management API did not return the same state for the consequent %d iterations yet",
+				w.WorkspaceGroupID, w.State, config.WorkspaceGroupConsistencyThreshold,
+			)
+		}
+
+		return nil
+	}
+}
+
+func fatalWorkspaceGroupStateError(w management.WorkspaceGroup) error {
+	if w.State == management.WorkspaceGroupStateTERMINATED {
+		return fmt.Errorf("workspace group %s is %s; it was likely terminated outside Terraform. Run terraform plan to remove it from state and recreate it",
+			w.WorkspaceGroupID, w.State,
+		)
+	}
+
+	return fmt.Errorf("workspace group %s is %s; %s", w.WorkspaceGroupID, w.State, config.ContactSupportErrorDetail)
 }
 
 func isFatalWorkspaceGroupState(state management.WorkspaceGroupState) bool {
