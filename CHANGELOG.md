@@ -10,6 +10,16 @@
 
 - Bump `github.com/singlestore-labs/singlestore-go/management` from 1.2.178-dev to 1.2.183-dev.
 
+## Unreleased
+
+### Added
+
+- `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it.
+
+### Build
+
+- Update `singlestore-go/management` to v1.2.185-dev.
+
 ## v0.2.0 - 2026-11-19
 
 ### Deprecated

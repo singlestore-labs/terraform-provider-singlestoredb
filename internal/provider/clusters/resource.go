@@ -87,6 +87,7 @@ type clusterResourceModel struct {
 	DeploymentType      types.String              `tfsdk:"deployment_type"`
 	OptInPreviewFeature types.Bool                `tfsdk:"opt_in_preview_feature"`
 	MultiAZ             types.Bool                `tfsdk:"multi_az"`
+	CmekID              types.String              `tfsdk:"cmek_id"`
 	OutboundAllowList   types.String              `tfsdk:"outbound_allow_list"`
 	Endpoint            types.String              `tfsdk:"endpoint"`
 	CreatedAt           types.String              `tfsdk:"created_at"`
@@ -258,6 +259,17 @@ func (r *clusterResource) Schema(_ context.Context, _ resource.SchemaRequest, re
 				Default:             booldefault.StaticBool(false),
 				MarkdownDescription: "Enables deployment across multiple availability zones.",
 			},
+			"cmek_id": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
+				MarkdownDescription: "The ID of the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. If omitted, the cluster uses provider-managed encryption. It cannot be changed after the cluster is created.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+				},
+			},
 			"outbound_allow_list": schema.StringAttribute{
 				Computed:            true,
 				MarkdownDescription: "The account ID which must be allowed for outbound connections. This is only applicable to AWS provider.",
@@ -384,6 +396,7 @@ func (r *clusterResource) Create(ctx context.Context, req resource.CreateRequest
 	createBody := management.Cluster{
 		AutoScale:           toCreateAutoScale(plan),
 		AutoSuspend:         toAutoSuspend(plan),
+		CmekID:              util.MaybeString(plan.CmekID),
 		DeploymentType:      util.ClusterDeploymentTypeString(plan.DeploymentType),
 		ExpiresAt:           util.MaybeString(plan.ExpiresAt),
 		FirewallRanges:      &firewallRanges,
@@ -917,6 +930,7 @@ func rejectImmutableChange(plan, state *clusterResourceModel, diags *diag.Diagno
 		{"region_name", plan.RegionName, state.RegionName},
 		{"kai", plan.Kai, state.Kai},
 		{"multi_az", plan.MultiAZ, state.MultiAZ},
+		{"cmek_id", plan.CmekID, state.CmekID},
 		{"opt_in_preview_feature", plan.OptInPreviewFeature, state.OptInPreviewFeature},
 	} {
 		if changedKnown(a.plan, a.state) {
@@ -1220,6 +1234,7 @@ func toClusterResourceModel(cluster management.Cluster, adminPassword string, pr
 		DeploymentType:      deploymentTypeForState(cluster.DeploymentType, prior.DeploymentType),
 		OptInPreviewFeature: types.BoolValue(util.Deref(cluster.OptInPreviewFeature)),
 		MultiAZ:             types.BoolValue(util.Deref(cluster.MultiAZ)),
+		CmekID:              cmekIDForState(cluster.CmekID, prior.CmekID),
 		OutboundAllowList:   util.MaybeStringValue(cluster.OutboundAllowList),
 		Endpoint:            endpointForState(cluster.Endpoint, prior.Endpoint),
 		CreatedAt:           util.MaybeTimeValue(cluster.CreatedAt),
@@ -1300,6 +1315,26 @@ func endpointForState(endpoint *string, prior types.String) types.String {
 	return util.MaybeStringValue(endpoint)
 }
 
+// cmekIDForState stores the CMEK ID the API returned. GET /v2/clusters reports
+// a cluster without a CMEK as "" or null, both stored as null. A response that
+// omits the field keeps the known prior value.
+func cmekIDForState(cmekID *string, prior types.String) types.String {
+	if cmekID == nil && !prior.IsNull() && !prior.IsUnknown() {
+		return prior
+	}
+
+	return nonEmptyStringValue(cmekID)
+}
+
+// nonEmptyStringValue returns null for a nil or empty string.
+func nonEmptyStringValue(s *string) types.String {
+	if s == nil || *s == "" {
+		return types.StringNull()
+	}
+
+	return types.StringValue(*s)
+}
+
 // kaiForState stores the kai flag the API returned, or keeps the known prior value
 // when the response omits it, so apply matches a plan that enabled kai.
 func kaiForState(kai *bool, prior types.Bool) types.Bool {
@@ -1346,6 +1381,7 @@ func nullUnknownClusterState(model *clusterResourceModel) {
 	model.ExpiresAt = nullUnknownString(model.ExpiresAt)
 	model.CloudProvider = nullUnknownString(model.CloudProvider)
 	model.RegionName = nullUnknownString(model.RegionName)
+	model.CmekID = nullUnknownString(model.CmekID)
 	model.DeploymentType = nullUnknownString(model.DeploymentType)
 	model.OutboundAllowList = nullUnknownString(model.OutboundAllowList)
 	model.Endpoint = nullUnknownString(model.Endpoint)

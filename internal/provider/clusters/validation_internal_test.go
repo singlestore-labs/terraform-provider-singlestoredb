@@ -796,3 +796,22 @@ func TestEndpointForState(t *testing.T) {
 		require.Equal(t, tc.want, endpointForState(tc.api, tc.prior), name)
 	}
 }
+
+// TestCmekIDForState stores the API's empty CMEK ID as null and keeps the prior
+// key when a response omits the field.
+func TestCmekIDForState(t *testing.T) {
+	for name, tc := range map[string]struct {
+		api   *string
+		prior types.String
+		want  types.String
+	}{
+		"api value":             {api: util.Ptr("key-2"), prior: types.StringValue("key-1"), want: types.StringValue("key-2")},
+		"api empty":             {api: util.Ptr(""), prior: types.StringNull(), want: types.StringNull()},
+		"api empty over prior":  {api: util.Ptr(""), prior: types.StringValue("key-1"), want: types.StringNull()},
+		"omitted keeps prior":   {prior: types.StringValue("key-1"), want: types.StringValue("key-1")},
+		"omitted unknown prior": {prior: types.StringUnknown(), want: types.StringNull()},
+		"omitted null prior":    {prior: types.StringNull(), want: types.StringNull()},
+	} {
+		require.Equal(t, tc.want, cmekIDForState(tc.api, tc.prior), name)
+	}
+}

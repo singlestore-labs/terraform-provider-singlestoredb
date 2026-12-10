@@ -41,6 +41,7 @@ type clusterDataSourceModel struct {
 	DeploymentType      types.String                 `tfsdk:"deployment_type"`
 	OptInPreviewFeature types.Bool                   `tfsdk:"opt_in_preview_feature"`
 	MultiAZ             types.Bool                   `tfsdk:"multi_az"`
+	CmekID              types.String                 `tfsdk:"cmek_id"`
 	OutboundAllowList   types.String                 `tfsdk:"outbound_allow_list"`
 	Endpoint            types.String                 `tfsdk:"endpoint"`
 	CreatedAt           types.String                 `tfsdk:"created_at"`
@@ -152,6 +153,7 @@ func toClusterDataSourceModel(cluster management.Cluster) clusterDataSourceModel
 		DeploymentType:      deploymentTypeForState(cluster.DeploymentType, types.StringNull()),
 		OptInPreviewFeature: types.BoolValue(util.Deref(cluster.OptInPreviewFeature)),
 		MultiAZ:             types.BoolValue(util.Deref(cluster.MultiAZ)),
+		CmekID:              nonEmptyStringValue(cluster.CmekID),
 		OutboundAllowList:   util.MaybeStringValue(cluster.OutboundAllowList),
 		Endpoint:            util.MaybeStringValue(cluster.Endpoint),
 		CreatedAt:           util.MaybeTimeValue(cluster.CreatedAt),
@@ -258,6 +260,10 @@ func newClusterDataSourceSchemaAttributes(conf clusterDataSourceSchemaConfig) ma
 		"multi_az": schema.BoolAttribute{
 			Computed:            true,
 			MarkdownDescription: "Whether the cluster is deployed across multiple availability zones.",
+		},
+		"cmek_id": schema.StringAttribute{
+			Computed:            true,
+			MarkdownDescription: "The ID of the customer-managed encryption key (CMEK) that encrypts the cluster, or null when the cluster uses provider-managed encryption.",
 		},
 		"outbound_allow_list": schema.StringAttribute{
 			Computed:            true,
