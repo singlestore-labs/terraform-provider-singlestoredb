@@ -856,14 +856,10 @@ func modifyUpdatePlan(ctx context.Context, respPlan *tfsdk.Plan, cfg tfsdk.Confi
 		return
 	}
 
-	// UseStateForUnknown skips a null state, so an unconfigured project_name the API
-	// did not return stays unknown and would look like a change. Keep it null.
-	if plan.ProjectName.IsUnknown() && state.ProjectName.IsNull() {
-		plan.ProjectName = types.StringNull()
-		diags.Append(respPlan.SetAttribute(ctx, path.Root("project_name"), types.StringNull())...)
-		if diags.HasError() {
-			return
-		}
+	keepNullProjectName(ctx, respPlan, plan, state, diags)
+	keepNullCmekID(ctx, respPlan, cfg, plan, state, diags)
+	if diags.HasError() {
+		return
 	}
 
 	if err := validateModifyProjectName(plan, state); err != nil {
@@ -897,6 +893,33 @@ func modifyUpdatePlan(ctx context.Context, respPlan *tfsdk.Plan, cfg tfsdk.Confi
 	if generalConfigMayChange(*state, *plan) {
 		leaveOmittedSuspendedUnknown(ctx, respPlan, cfg, diags)
 	}
+}
+
+// keepNullProjectName keeps an unconfigured project_name the API did not return
+// null. UseStateForUnknown skips a null state, so it would stay unknown and look
+// like a change.
+func keepNullProjectName(ctx context.Context, respPlan *tfsdk.Plan, plan, state *clusterResourceModel, diags *diag.Diagnostics) {
+	if plan.ProjectName.IsUnknown() && state.ProjectName.IsNull() {
+		plan.ProjectName = types.StringNull()
+		diags.Append(respPlan.SetAttribute(ctx, path.Root("project_name"), types.StringNull())...)
+	}
+}
+
+// keepNullCmekID plans an omitted cmek_id as null for a cluster without a CMEK.
+// UseStateForUnknown skips a null state, so the plan would otherwise show the key
+// as known after apply. A configured but unknown key stays unknown: the immutable
+// check runs on it when Terraform plans again during apply.
+func keepNullCmekID(ctx context.Context, respPlan *tfsdk.Plan, cfg tfsdk.Config, plan, state *clusterResourceModel, diags *diag.Diagnostics) {
+	if diags.HasError() || !plan.CmekID.IsUnknown() || !state.CmekID.IsNull() {
+		return
+	}
+	var configured types.String
+	diags.Append(cfg.GetAttribute(ctx, path.Root("cmek_id"), &configured)...)
+	if diags.HasError() || !configured.IsNull() {
+		return
+	}
+	plan.CmekID = types.StringNull()
+	diags.Append(respPlan.SetAttribute(ctx, path.Root("cmek_id"), types.StringNull())...)
 }
 
 // leaveOmittedSuspendedUnknown plans an omitted suspended as known after apply.
@@ -1234,7 +1257,7 @@ func toClusterResourceModel(cluster management.Cluster, adminPassword string, pr
 		DeploymentType:      deploymentTypeForState(cluster.DeploymentType, prior.DeploymentType),
 		OptInPreviewFeature: types.BoolValue(util.Deref(cluster.OptInPreviewFeature)),
 		MultiAZ:             types.BoolValue(util.Deref(cluster.MultiAZ)),
-		CmekID:              cmekIDForState(cluster.CmekID, prior.CmekID),
+		CmekID:              nonEmptyStringValue(cluster.CmekID),
 		OutboundAllowList:   util.MaybeStringValue(cluster.OutboundAllowList),
 		Endpoint:            endpointForState(cluster.Endpoint, prior.Endpoint),
 		CreatedAt:           util.MaybeTimeValue(cluster.CreatedAt),
@@ -1315,18 +1338,8 @@ func endpointForState(endpoint *string, prior types.String) types.String {
 	return util.MaybeStringValue(endpoint)
 }
 
-// cmekIDForState stores the CMEK ID the API returned. GET /v2/clusters reports
-// a cluster without a CMEK as "" or null, both stored as null. A response that
-// omits the field keeps the known prior value.
-func cmekIDForState(cmekID *string, prior types.String) types.String {
-	if cmekID == nil && !prior.IsNull() && !prior.IsUnknown() {
-		return prior
-	}
-
-	return nonEmptyStringValue(cmekID)
-}
-
-// nonEmptyStringValue returns null for a nil or empty string.
+// nonEmptyStringValue returns null for a nil or empty string. GET /v2/clusters
+// reports a cluster without a CMEK as "" or null.
 func nonEmptyStringValue(s *string) types.String {
 	if s == nil || *s == "" {
 		return types.StringNull()
