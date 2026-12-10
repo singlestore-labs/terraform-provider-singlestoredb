@@ -43,6 +43,8 @@ const (
 	WorkspaceScaleTakesAtLeast = 30 * time.Second
 	// PrivateConnectionCreationTimeout limits the private connection creation time.
 	PrivateConnectionCreationTimeout = 10 * time.Minute
+	// DelegatedEntityCreationTimeout limits the wait for a delegated entity to appear after create.
+	DelegatedEntityCreationTimeout = 5 * time.Minute
 	// PortalAPIKeysPageRedirect redirects to the API keys page of the default organization.
 	PortalAPIKeysPageRedirect = "https://portal.singlestore.com/organizations/org-id/api-keys" //nolint:gosec
 	// SupportURL directs to SingleStore support.
