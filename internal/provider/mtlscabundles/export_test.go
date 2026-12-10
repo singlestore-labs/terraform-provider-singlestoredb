@@ -16,6 +16,16 @@ func ShortenWaits(t *testing.T) {
 	})
 }
 
+// SetUploadTimeout sets the upload wait, which is also the grace period for
+// an unconfirmed upload. Call it after ShortenWaits.
+func SetUploadTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+
+	prev := uploadTimeout
+	uploadTimeout = d
+	t.Cleanup(func() { uploadTimeout = prev })
+}
+
 // NewTestCAPEM returns a self-signed CA certificate and its private key, both PEM-encoded.
 func NewTestCAPEM(t *testing.T, commonName string) (string, string) {
 	t.Helper()

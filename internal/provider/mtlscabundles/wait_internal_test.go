@@ -91,6 +91,31 @@ func TestRemoved(t *testing.T) {
 	}
 }
 
+func TestSettled(t *testing.T) {
+	tests := []struct {
+		name string
+		obs  observation
+		want outcome
+	}{
+		{"404, the upload may be in flight", noBundle, keepPolling},
+		{"empty bundle after a failed attempt", ok200(management.CABundleStateERROR, "", "upload failed"), keepPolling},
+		{"a bundle landed", ok200(management.CABundleStateUPLOADED, "bundle-A"), succeeded},
+		{"a bundle in place after a failed removal", ok200(management.CABundleStateERROR, "bundle-A", "removal failed"), succeeded},
+		{"transport error", transient, keepPolling},
+		{"5xx", serverError, keepPolling},
+		{"200 without JSON", noJSON, keepPolling},
+		{"401", unauthorized, failed},
+		{"403", forbidden, failed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, _ := settled(tt.obs)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestPoll(t *testing.T) {
 	prev := pollInterval
 	pollInterval = time.Millisecond

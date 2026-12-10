@@ -796,6 +796,86 @@ func TestMTLSCABundleUploadUnauthorized(t *testing.T) {
 	})
 }
 
+// TestMTLSCABundleUnconfirmedUploadThenDestroy covers destroy right after
+// an accepted upload whose wait failed early: GET still answers 404 while it
+// is in flight, so destroy waits for it to land and removes it rather than
+// dropping the resource and leaving the bundle behind.
+func TestMTLSCABundleUnconfirmedUploadThenDestroy(t *testing.T) {
+	f, url := startFake(t)
+	mtlscabundles.SetUploadTimeout(t, time.Minute)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.unauthorizedAfterPost, f.landAfter = 1, 5 })
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{APIServiceURL: url, APIKey: testutil.UnusedAPIKey}, resource.TestCase{
+		Steps: []resource.TestStep{{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`saved as tainted`),
+		}},
+		CheckDestroy: func(*terraform.State) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.inFlight != nil || f.bundle != nil {
+				return fmt.Errorf("destroy left the upload in place (in flight: %t)", f.inFlight != nil)
+			}
+			if f.deletes != 1 {
+				return fmt.Errorf("want 1 DELETE, got %d", f.deletes)
+			}
+
+			return nil
+		},
+	})
+}
+
+// TestMTLSCABundleUnconfirmedUploadNeverLands covers an unconfirmed upload
+// that never lands: destroy accepts the absence once the grace period ends.
+func TestMTLSCABundleUnconfirmedUploadNeverLands(t *testing.T) {
+	f, url := startFake(t)
+	mtlscabundles.SetUploadTimeout(t, 3*time.Second)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.unauthorizedAfterPost, f.landAfter = 1, 1<<30 })
+
+	unitTest(t, url, resource.TestStep{
+		Config:      bundleConfig(ca1),
+		ExpectError: regexp.MustCompile(`saved as tainted`),
+	})
+
+	_, deletes := f.counts()
+	require.Zero(t, deletes)
+}
+
+// TestMTLSCABundleUnconfirmedUploadKeptByRefresh covers a refresh during the
+// grace period: a 404 may be the upload in flight, so the resource stays.
+func TestMTLSCABundleUnconfirmedUploadKeptByRefresh(t *testing.T) {
+	f, url := startFake(t)
+	mtlscabundles.SetUploadTimeout(t, time.Minute)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+	f.set(func(f *fakeAPI) { f.unauthorizedAfterPost, f.landAfter = 1, 1<<30 })
+
+	unitTest(t, url,
+		resource.TestStep{
+			Config:      bundleConfig(ca1),
+			ExpectError: regexp.MustCompile(`saved as tainted`),
+		},
+		resource.TestStep{
+			RefreshState:       true,
+			ExpectNonEmptyPlan: true, // The tainted resource is replaced.
+			Check: resource.ComposeAggregateTestCheckFunc(
+				resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+				func(*terraform.State) error {
+					// Let the upload land so destroy removes it.
+					f.set(func(f *fakeAPI) { f.landIn = 0 })
+
+					return nil
+				},
+			),
+		},
+	)
+
+	_, deletes := f.counts()
+	require.Equal(t, 1, deletes)
+	require.Nil(t, f.bundle)
+}
+
 // TestMTLSCABundleDeleteLeavesDifferentBundle covers another bundle uploaded
 // after the refresh that preceded destroy: Delete sends no DELETE and leaves
 // it in place.

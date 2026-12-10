@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -114,6 +115,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 
 	plan.ID = types.StringValue(id.String())
 	mayHaveLanded, serr := r.upload(ctx, id, bundle)
+	uploadDeadline := time.Now().Add(uploadTimeout)
 	if serr == nil {
 		if werr := poll(ctx, uploadTimeout, r.observer(id), uploaded(bundle)); werr != nil {
 			// The upload may still land.
@@ -130,6 +132,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		// the resource is removed from config, so save it as tainted.
 		if mayHaveLanded {
 			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+			resp.Diagnostics.Append(setPendingUpload(ctx, resp.Private, uploadDeadline)...)
 			serr.Detail += "\n\n" + savedAsTainted
 		}
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
@@ -203,10 +206,16 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	current, serr := r.read(ctx, id)
-	if serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
+	current, deadline, diags := r.readWithPending(ctx, req.Private, id)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
+	// An unconfirmed upload may still be in flight, which GET cannot tell
+	// apart from nothing uploaded. Keep the resource so destroy or the
+	// replacement can remove the bundle if it lands.
+	if current.absent() && inGrace(deadline) {
 		return
 	}
 
@@ -222,6 +231,9 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
+	if !deadline.IsZero() {
+		resp.Diagnostics.Append(clearPendingUpload(ctx, resp.Private)...)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, refreshedModel(id, state, current.bundle.CaBundle))...)
 }
 
@@ -273,10 +285,18 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	current, serr := r.read(ctx, id)
-	if serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
+	current, deadline, diags := r.readWithPending(ctx, req.Private, id)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 
+	// Read keeps a resource whose upload may still land, and with
+	// -refresh=false Read does not run at all, so wait here before
+	// accepting that nothing landed.
+	current, diags = r.settlePendingUpload(ctx, id, current, deadline)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
