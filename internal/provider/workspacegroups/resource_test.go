@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -305,6 +306,120 @@ func TestCRUDWorkspaceGroup(t *testing.T) { //nolint:maintidx,cyclop
 	})
 
 	require.Empty(t, writeHandlers, "all the mutating REST calls should have been called, but %d is left not called yet", len(writeHandlers))
+}
+
+// TestUpdateWaitsForActiveStateBeforePatch ensures Update waits for a PENDING
+// workspace group (e.g. right after Create) to become ACTIVE before issuing PATCH.
+func TestUpdateWaitsForActiveStateBeforePatch(t *testing.T) {
+	server := newWorkspaceGroupPendingToActiveTestServer(t)
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: testutil.UpdatableConfig(examples.WorkspaceGroupsResource).String(),
+				Check: resource.TestCheckResourceAttr(
+					"singlestoredb_workspace_group.this", "name", config.TestInitialWorkspaceGroupName,
+				),
+			},
+			{
+				Config: testutil.UpdatableConfig(examples.WorkspaceGroupsResource).
+					WithWorkspaceGroupResource("this")("name", cty.StringVal(updatedWorkspaceGroupName)).
+					String(),
+				Check: resource.TestCheckResourceAttr(
+					"singlestoredb_workspace_group.this", "name", updatedWorkspaceGroupName,
+				),
+			},
+		},
+	})
+}
+
+func newWorkspaceGroupPendingToActiveTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+
+	regionsv2 := []management.RegionV2{
+		{
+			Provider:   management.CloudProviderAWS,
+			RegionName: "us-east-1",
+		},
+	}
+
+	workspaceGroupID := uuid.New()
+	projectID := uuid.New()
+	projectName := config.TestInitialProjectName
+	createdAt := time.Now().UTC().Format(time.RFC3339)
+	currentName := config.TestInitialWorkspaceGroupName
+	state := management.WorkspaceGroupStatePENDING
+	getCalls := 0
+	// Handlers may run concurrently, so guard the shared mock state.
+	var mu sync.Mutex
+	// Create polls 5 times + post-step1 Read + pre-step2 Read = 7 GETs while PENDING,
+	// then 2 more PENDING GETs during Update before transitioning to ACTIVE; Update
+	// then needs consecutive ACTIVE readings before it sends PATCH.
+	const activeAfterGetCalls = 9
+
+	wgPath := fmt.Sprintf("/v1/workspaceGroups/%s", workspaceGroupID)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+pathV2Regions, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, regionsv2)
+	})
+	mux.HandleFunc("GET "+pathV2Projects, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, []management.Project{{Name: projectName, ProjectID: projectID}})
+	})
+	mux.HandleFunc("POST /v1/workspaceGroups", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, struct{ WorkspaceGroupID uuid.UUID }{WorkspaceGroupID: workspaceGroupID})
+	})
+	mux.HandleFunc("GET "+wgPath, func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		getCalls++
+		if getCalls >= activeAfterGetCalls {
+			state = management.WorkspaceGroupStateACTIVE
+		}
+		writeJSONResponse(t, w, management.WorkspaceGroup{
+			CreatedAt:         createdAt,
+			ExpiresAt:         util.Ptr(config.TestInitialWorkspaceGroupExpiresAt),
+			FirewallRanges:    util.Ptr([]string{config.TestInitialFirewallRange}),
+			Name:              currentName,
+			ProjectName:       &projectName,
+			RegionName:        regionsv2[0].RegionName,
+			Provider:          management.CloudProviderAWS,
+			State:             state,
+			WorkspaceGroupID:  workspaceGroupID,
+			DeploymentType:    &defaultDeploymentType,
+			OutboundAllowList: &testOutboundAllowList,
+		})
+	})
+	mux.HandleFunc("PATCH "+wgPath, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		// Mirror the real API, which returns 500 on an uninitialized cluster;
+		// the resulting apply error fails the test.
+		if state != management.WorkspaceGroupStateACTIVE {
+			http.Error(w, "PATCH must not be called while workspace group is still PENDING", http.StatusInternalServerError)
+
+			return
+		}
+		var input management.WorkspaceGroupUpdate
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+
+			return
+		}
+		currentName = util.Deref(input.Name)
+		writeJSONResponse(t, w, struct{ WorkspaceGroupID uuid.UUID }{WorkspaceGroupID: workspaceGroupID})
+	})
+	mux.HandleFunc("DELETE "+wgPath, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONResponse(t, w, struct{ WorkspaceGroupID uuid.UUID }{WorkspaceGroupID: workspaceGroupID})
+	})
+
+	return httptest.NewServer(mux)
 }
 
 func TestWorkspaceGroupResourceIntegration(t *testing.T) {
