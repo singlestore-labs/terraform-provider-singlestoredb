@@ -72,8 +72,12 @@ type fakeAPI struct {
 	// lostPostResponses makes every POST land the bundle but answer 503 with
 	// Retry-After: 0, so the HTTP client retries at once and gives up.
 	lostPostResponses bool
-	// rejectPost makes the next POST answer 400.
-	rejectPost bool
+	// rejectPost, when set, is the status code the next POST answers with.
+	rejectPost int
+	// failDeletes makes DELETE answer 403.
+	failDeletes bool
+	// unreadableGETs makes GET answer 200 with an HTML body.
+	unreadableGETs bool
 
 	posts, deletes int
 }
@@ -98,6 +102,11 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclo
 		f.post(w, r)
 	case r.URL.Path == bundlePath && r.Method == http.MethodDelete:
 		f.deletes++
+		if f.failDeletes {
+			w.WriteHeader(http.StatusForbidden)
+
+			return
+		}
 		if f.bundle != nil && f.bundle.CaBundle != "" && f.inFlight == nil {
 			f.removeIn = f.removeAfter
 		}
@@ -109,6 +118,13 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) { //nolint:cyclo
 }
 
 func (f *fakeAPI) get(w http.ResponseWriter) { //nolint:cyclop // One case per simulated behavior.
+	if f.unreadableGETs {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>maintenance</html>"))
+
+		return
+	}
+
 	if f.unauthorizedGETs > 0 {
 		f.unauthorizedGETs--
 		w.WriteHeader(http.StatusUnauthorized)
@@ -172,10 +188,10 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if f.rejectPost {
-		f.rejectPost = false
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte("invalid CA bundle"))
+	if code := f.rejectPost; code != 0 {
+		f.rejectPost = 0
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, "rejected with %d", code)
 
 		return
 	}
@@ -473,34 +489,163 @@ func TestMTLSCABundleUnconfirmedCreateLeavesOtherBundle(t *testing.T) {
 	}
 }
 
-// TestMTLSCABundleRejectedPostSavesNothing covers a 400: the API refused the
+// TestMTLSCABundleRejectedPostSavesNothing covers a 4xx: the API refused the
 // upload, so Create saves nothing. A matching bundle installed afterwards is
 // adopted on the next apply rather than deleted as a tainted resource's.
 func TestMTLSCABundleRejectedPostSavesNothing(t *testing.T) {
+	for code, wantErr := range map[int]string{
+		http.StatusBadRequest: `Bad Request`,
+		http.StatusNotFound:   `(?s)Cluster not found.*was not found or is terminated`,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			f, url := startFake(t)
+			ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+			f.set(func(f *fakeAPI) { f.rejectPost = code })
+
+			unitTest(t, url,
+				resource.TestStep{
+					Config:      bundleConfig(ca1),
+					ExpectError: regexp.MustCompile(wantErr),
+				},
+				resource.TestStep{
+					PreConfig: func() {
+						f.set(func(f *fakeAPI) {
+							f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca1}
+						})
+					},
+					Config: bundleConfig(ca1),
+					Check: func(*terraform.State) error {
+						_, deletes := f.counts()
+						require.Zero(t, deletes, "nothing was saved, so nothing was replaced")
+
+						return nil
+					},
+				},
+			)
+		})
+	}
+}
+
+// TestMTLSCABundleUnknownAtPlan covers a ca_bundle that is unknown at plan,
+// as with tls_self_signed_cert.cert_pem: the validator skips it at plan, and
+// an invalid bundle fails at apply before it is uploaded.
+func TestMTLSCABundleUnknownAtPlan(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		f, url := startFake(t)
+		ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+		unitTest(t, url, resource.TestStep{
+			Config: unknownBundleConfig(t, ca1),
+			Check:  resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+		})
+
+		posts, _ := f.counts()
+		require.Equal(t, 1, posts)
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		f, url := startFake(t)
+		ca1, key1 := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+		unitTest(t, url, resource.TestStep{
+			Config:      unknownBundleConfig(t, ca1+key1),
+			ExpectError: regexp.MustCompile(`(?s)Invalid CA bundle.*PEM block 2 is "EC PRIVATE KEY"`),
+		})
+
+		posts, _ := f.counts()
+		require.Zero(t, posts, "the invalid bundle was not uploaded")
+	})
+}
+
+// unknownBundleConfig passes the bundle through terraform_data, whose output
+// is unknown at plan until it is created.
+func unknownBundleConfig(t *testing.T, caBundle string) string {
+	t.Helper()
+
+	file, diags := hclwrite.ParseConfig([]byte(bundleConfig(caBundle)), "", hcl.InitialPos)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	data := file.Body().AppendNewBlock("resource", []string{"terraform_data", "bundle"})
+	data.Body().SetAttributeValue("input", cty.StringVal(caBundle))
+	file.Body().FirstMatchingBlock("resource", []string{"singlestoredb_mtls_ca_bundle", "this"}).Body().
+		SetAttributeTraversal("ca_bundle", hcl.Traversal{
+			hcl.TraverseRoot{Name: "terraform_data"},
+			hcl.TraverseAttr{Name: "bundle"},
+			hcl.TraverseAttr{Name: "output"},
+		})
+
+	return string(file.Bytes())
+}
+
+// TestMTLSCABundleImportWithoutBundle covers importing a group that has no
+// bundle: there is nothing to adopt, so the import fails.
+func TestMTLSCABundleImportWithoutBundle(t *testing.T) {
+	_, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url, resource.TestStep{
+		Config:        bundleConfig(ca1),
+		ResourceName:  resourceAddress,
+		ImportState:   true,
+		ImportStateId: clusterID.String(),
+		ExpectError:   regexp.MustCompile(`Cannot import non-existent remote object`),
+	})
+}
+
+// TestMTLSCABundleUnreadableRead covers a GET that answers 200 without a JSON
+// bundle, as a proxy might during maintenance: refresh fails rather than
+// treating the bundle as gone and dropping the resource.
+func TestMTLSCABundleUnreadableRead(t *testing.T) {
 	f, url := startFake(t)
 	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
-	f.set(func(f *fakeAPI) { f.rejectPost = true })
 
 	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
 		resource.TestStep{
-			Config:      bundleConfig(ca1),
-			ExpectError: regexp.MustCompile(`Bad Request`),
+			PreConfig:    func() { f.set(func(f *fakeAPI) { f.unreadableGETs = true }) },
+			RefreshState: true,
+			ExpectError:  regexp.MustCompile(`(?s)unreadable response.*Content-Type "text/html"`),
 		},
 		resource.TestStep{
-			PreConfig: func() {
-				f.set(func(f *fakeAPI) {
-					f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: ca1}
-				})
-			},
-			Config: bundleConfig(ca1),
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.unreadableGETs = false }) },
+			Config:    bundleConfig(ca1),
+			Check:     resource.TestCheckResourceAttr(resourceAddress, "ca_bundle", ca1),
+		},
+	)
+
+	posts, _ := f.counts()
+	require.Equal(t, 1, posts, "the resource stayed in state, so it was not uploaded again")
+}
+
+// TestMTLSCABundleFailedDelete covers a DELETE the API refuses: destroy fails
+// and keeps the resource, and the next destroy removes the bundle.
+func TestMTLSCABundleFailedDelete(t *testing.T) {
+	f, url := startFake(t)
+	ca1, _ := mtlscabundles.NewTestCAPEM(t, "ca-1")
+
+	unitTest(t, url,
+		resource.TestStep{Config: bundleConfig(ca1)},
+		resource.TestStep{
+			PreConfig:   func() { f.set(func(f *fakeAPI) { f.failDeletes = true }) },
+			Config:      bundleConfig(ca1),
+			Destroy:     true,
+			ExpectError: regexp.MustCompile(`status code Forbidden`),
+		},
+		resource.TestStep{
+			PreConfig: func() { f.set(func(f *fakeAPI) { f.failDeletes = false }) },
+			Config:    bundleConfig(ca1),
 			Check: func(*terraform.State) error {
-				_, deletes := f.counts()
-				require.Zero(t, deletes, "nothing was saved, so nothing was replaced")
+				posts, _ := f.counts()
+				require.Equal(t, 1, posts, "the resource stayed in state, so it was not uploaded again")
 
 				return nil
 			},
 		},
 	)
+
+	_, deletes := f.counts()
+	require.Equal(t, 2, deletes, "the refused DELETE and the final one")
+	require.Nil(t, f.bundle, "the final destroy removed the bundle")
 }
 
 // TestMTLSCABundleConflictWithoutBundle covers a 409 whose GET finds no

@@ -105,7 +105,9 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	// The bundle may have been unknown at plan, so the validator skipped it.
+	// A bundle unknown at plan skips the validator then. Terraform runs it
+	// again at apply once the bundle is known, but an invalid bundle must
+	// never be sent, so check here too.
 	bundle := plan.CABundle.ValueString()
 	if err := validateBundle(bundle); err != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("ca_bundle"), "Invalid CA bundle", err.Error())
@@ -220,12 +222,21 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 	}
 
 	// Removed outside Terraform, a failed upload, or the cluster is gone.
-	// A different bundle is dropped too rather than copied into state, so
-	// Delete never removes a bundle this resource did not upload; the next
-	// apply's upload gets 409 and says to import it. Import has no stored
-	// bundle and adopts the one in place.
-	if current.absent() ||
-		(!state.CABundle.IsNull() && !current.holds(state.CABundle.ValueString())) {
+	if current.absent() {
+		resp.State.RemoveResource(ctx)
+
+		return
+	}
+
+	// A different bundle is dropped rather than copied into state, so Delete
+	// never removes a bundle this resource did not upload. The plan then shows
+	// a plain create, so warn about what that apply will do. Import has no
+	// stored bundle and adopts the one in place.
+	if !state.CABundle.IsNull() && !current.holds(state.CABundle.ValueString()) {
+		resp.Diagnostics.AddWarning(differentBundleSummary,
+			fmt.Sprintf("The workspace group of cluster %s has a CA bundle that this resource did not upload, so Terraform removed the resource from state "+
+				"and left that bundle in place. The next apply adopts it if ca_bundle holds the same certificates, and fails otherwise. "+
+				"To replace it with ca_bundle, import it first: terraform import ADDRESS %s", id, id))
 		resp.State.RemoveResource(ctx)
 
 		return
@@ -307,7 +318,7 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 	// DELETE removes whatever bundle the group has, so leave a bundle that
 	// someone else uploaded alone.
 	if !current.holds(state.CABundle.ValueString()) {
-		resp.Diagnostics.AddWarning("A different mTLS CA bundle is in place",
+		resp.Diagnostics.AddWarning(differentBundleSummary,
 			fmt.Sprintf("The workspace group of cluster %s has a different CA bundle from the one this resource uploaded, so Terraform left it in place "+
 				"and removed the resource from state. To manage that bundle, import it: terraform import ADDRESS %s", id, id))
 
@@ -390,6 +401,8 @@ func conflictWithoutBundleError(id management.ClusterID) *util.SummaryWithDetail
 			"so another upload or removal may have run at the same time. Run terraform apply again.", id),
 	}
 }
+
+const differentBundleSummary = "A different mTLS CA bundle is in place"
 
 const savedAsTainted = "The resource is saved as tainted; the next apply removes the bundle if it is in place and uploads it again."
 
