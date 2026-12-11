@@ -60,6 +60,9 @@ type QueryRowsResponse struct {
 	Error *apiErrorBody `json:"error,omitempty"`
 }
 
+// TODO: accept a client certificate and key, so statements can run as users
+// created with REQUIRE SUBJECT (mTLS, see singlestoredb_mtls_ca_bundle).
+//
 // NewClient creates a Data API client for the given base URL and credentials.
 func NewClient(baseURL, username, password string) *Client {
 	return &Client{

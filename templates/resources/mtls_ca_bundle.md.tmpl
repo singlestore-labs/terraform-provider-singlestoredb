@@ -1,0 +1,53 @@
+---
+page_title: "{{.Name}} {{.Type}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Name}} ({{.Type}})
+
+{{ .Description | trimspace }}
+
+## Example Usage
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle/resource.tf" }}
+
+### End-to-end mTLS
+
+This example creates a cluster, a private CA, the CA bundle, a client certificate, and a database user that can log in only with that certificate.
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle_end_to_end/resource.tf" }}
+
+Log in as `app` with the client certificate and key:
+
+```shell
+terraform output -raw client_cert_pem > client.pem
+(umask 077; rm -f client-key.pem; terraform output -raw client_key_pem > client-key.pem)
+mysql -u app -h "$(terraform output -raw endpoint)" -P 3306 --ssl-cert=client.pem --ssl-key=client-key.pem -e 'select 1'
+```
+
+## Behavior
+
+- **Declare the bundle once per workspace group.** If clusters A and B share a group, set `cluster_id` to A's ID. B uses the same bundle without a second resource. Do not declare or import it again in another module or Terraform state. The provider does not enforce exclusive ownership: concurrent uploads through A and B can both be accepted, and the last upload wins.
+- **Changes replace the bundle.** The API has no update. Terraform removes the old bundle, waits until it is gone, and uploads the new one, so mTLS logins that need it fail in between. Edits that keep the same certificates (line endings, whitespace, comments) and other spellings of the same `cluster_id` UUID are not changes.
+- **Uploads and removals are asynchronous.** Terraform waits up to 10 minutes for an upload to be in place and up to 5 minutes for a removal to finish; otherwise the apply fails with the last response from the API. A failed upload (`ERROR`) is reported only when the 10-minute wait ends.
+- **Failed uploads.** A rejected upload (for example, 400) saves nothing. If Terraform cannot tell whether an upload landed (the wait times out or is interrupted, or the request fails with a server or network error), it saves the resource as tainted: the next apply removes the bundle if it landed and uploads it again, and destroy removes it. Either may first wait up to 10 minutes after the failed upload for it to land.
+- **Drift.** A bundle removed outside Terraform, or one whose last upload failed, is removed from state and uploaded on the next apply.
+- **Bundles Terraform did not upload are left in place.** If refresh, destroy, or a replacement finds a different bundle, Terraform warns, removes the resource from state, and leaves that bundle alone. The next apply adopts it if `ca_bundle` holds the same certificates and fails otherwise. To replace it with `ca_bundle`, import it first.
+- **Import.** Import with the cluster ID set in `cluster_id`, and set `ca_bundle` to the installed certificates first; otherwise the next plan replaces the bundle. A group whose last upload failed has no bundle to import.
+- **Deleting the cluster in `cluster_id`.** Terraform tracks the bundle through that cluster. If it is deleted while other clusters in the group remain, the resource is removed from state although the group keeps its bundle, and creating it again fails because a bundle exists. Point `cluster_id` at a remaining cluster in the group and import the bundle.
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Import
+
+Import is supported using the following syntax:
+
+In Terraform v1.5.0 and later, the [`import` block](https://developer.hashicorp.com/terraform/language/import) can be used with the `id` attribute, for example:
+
+{{ tffile "examples/resources/singlestoredb_mtls_ca_bundle/import-by-string-id.tf" }}
+
+The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
+
+{{ codefile "shell" "examples/resources/singlestoredb_mtls_ca_bundle/import.sh" }}
