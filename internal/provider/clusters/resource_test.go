@@ -66,6 +66,7 @@ func TestCRUDCluster(t *testing.T) { //nolint:maintidx,cyclop
 	cluster := management.Cluster{
 		AdminPassword:     util.Ptr(config.TestInitialAdminPassword),
 		ClusterID:         &clusterID,
+		CmekID:            util.Ptr(""), // GET /v2/clusters reports a cluster without a CMEK as "".
 		CreatedAt:         &createdAt,
 		DeploymentType:    &defaultDeploymentType,
 		Endpoint:          &endpoint,
@@ -146,6 +147,7 @@ func TestCRUDCluster(t *testing.T) { //nolint:maintidx,cyclop
 		var input management.Cluster
 		require.NoError(t, json.Unmarshal(body, &input))
 		require.Nil(t, input.AdminPassword, "create must not send adminPassword; the API generates it")
+		require.Nil(t, input.CmekID, "create must not send cmekID when cmek_id is omitted")
 		require.Equal(t, config.TestInitialWorkspaceGroupExpiresAt, util.Deref(input.ExpiresAt))
 		require.Equal(t, []string{config.TestInitialFirewallRange}, util.Deref(input.FirewallRanges))
 		require.Equal(t, "cluster-1", input.Name)
@@ -276,6 +278,7 @@ func TestCRUDCluster(t *testing.T) { //nolint:maintidx,cyclop
 					resource.TestCheckResourceAttr("singlestoredb_cluster.this", "outbound_allow_list", testOutboundAllowList),
 					resource.TestCheckResourceAttr("singlestoredb_cluster.this", "endpoint", endpoint),
 					resource.TestCheckResourceAttr("singlestoredb_cluster.this", "suspended", "false"),
+					resource.TestCheckNoResourceAttr("singlestoredb_cluster.this", "cmek_id"),
 				),
 			},
 			{
@@ -560,6 +563,106 @@ func TestImmutableClusterAttributes(t *testing.T) {
 					WithClusterResource("this")("name", cty.StringVal("renamed")).
 					String(),
 				ExpectError: regexp.MustCompile("Cannot update cluster name"),
+			},
+		},
+	})
+}
+
+// TestClusterCmekID sends cmek_id on create, stores the echoed key, and rejects
+// a later change: PATCH /v2/clusters has no cmekID.
+func TestClusterCmekID(t *testing.T) {
+	const cmekID = "arn:aws:kms:us-east-1:123456789012:key/test-key"
+	clusterID := uuid.MustParse("3ca3d359-021d-45ed-86cb-38b8d14ac507")
+	groupID := uuid.MustParse("4db4e46a-132e-56fe-97dc-49c9e25bd618")
+	projectID := uuid.New()
+	createdAt := time.Now().UTC()
+	provider := management.CloudProviderAWS
+	region := testRegion
+	size := config.TestInitialWorkspaceSize
+	sf := float32(1)
+	cc := float32(1)
+
+	cluster := management.Cluster{
+		ClusterID:      &clusterID,
+		CmekID:         util.Ptr(cmekID),
+		CreatedAt:      &createdAt,
+		DeploymentType: &defaultDeploymentType,
+		ExpiresAt:      util.Ptr(config.TestInitialWorkspaceGroupExpiresAt),
+		FirewallRanges: util.Ptr([]string{config.TestInitialFirewallRange}),
+		GroupID:        &groupID,
+		Name:           "cluster-1",
+		ProjectID:      projectID,
+		Provider:       &provider,
+		Region:         &region,
+		SizeConfig:     &management.SizeConfig{Size: &size, ScaleFactor: &sf, CacheConfig: &cc},
+		State:          util.Ptr(management.ClusterStateACTIVE),
+	}
+
+	posted := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Content-Type", "json")
+		var body any
+		switch {
+		case r.URL.Path == pathV2Projects && r.Method == http.MethodGet:
+			body = []management.Project{{Name: config.TestInitialProjectName, ProjectID: projectID}}
+		case r.URL.Path == pathV2Clusters+"/"+clusterID.String() && r.Method == http.MethodGet:
+			body = cluster
+		case r.URL.Path == pathV2Clusters && r.Method == http.MethodPost:
+			var input management.Cluster
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&input))
+			require.Equal(t, cmekID, util.Deref(input.CmekID))
+			posted = true
+			body = struct {
+				ClusterID uuid.UUID `json:"clusterID"` //nolint:tagliatelle // API uses clusterID.
+				GroupID   uuid.UUID `json:"groupID"`   //nolint:tagliatelle // API uses groupID.
+			}{ClusterID: clusterID, GroupID: groupID}
+		case r.URL.Path == pathV2Clusters+"/"+clusterID.String() && r.Method == http.MethodDelete:
+			cluster.State = util.Ptr(management.ClusterStateTERMINATED)
+			body = struct {
+				ClusterID uuid.UUID `json:"clusterID"` //nolint:tagliatelle // API uses clusterID.
+			}{ClusterID: clusterID}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotImplemented)
+
+			return
+		}
+		_, err := w.Write(testutil.MustJSON(body))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	withCmek := func(value string) string {
+		return testutil.UpdatableConfig(examples.ClustersResource).
+			WithClusterResource("this")("cmek_id", cty.StringVal(value)).
+			String()
+	}
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: withCmek(cmekID),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					func(*terraform.State) error {
+						require.True(t, posted)
+
+						return nil
+					},
+					resource.TestCheckResourceAttr("singlestoredb_cluster.this", "cmek_id", cmekID),
+				),
+			},
+			{
+				ResourceName:            "singlestoredb_cluster.this",
+				ImportState:             true,
+				ImportStateVerify:       true,
+				ImportStateVerifyIgnore: []string{"admin_password"},
+			},
+			{
+				Config:      withCmek(cmekID + "-rotated"),
+				ExpectError: regexp.MustCompile("Cannot update cluster cmek_id"),
 			},
 		},
 	})

@@ -41,6 +41,7 @@ output "this_cluster" {
 - `auto_suspend` (Attributes) Auto suspend settings for the cluster. (see [below for nested schema](#nestedatt--auto_suspend))
 - `cache_config` (Number) The cache config multiplier of the cluster.
 - `cloud_provider` (String) The cloud provider of the cluster.
+- `cmek_id` (String) The ID of the customer-managed encryption key (CMEK) that encrypts the cluster, or null when the cluster uses provider-managed encryption.
 - `created_at` (String) The timestamp when the cluster was created.
 - `deployment_type` (String) The deployment type of the cluster.
 - `endpoint` (String) The endpoint used to connect to the cluster.

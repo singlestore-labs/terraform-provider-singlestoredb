@@ -796,3 +796,74 @@ func TestEndpointForState(t *testing.T) {
 		require.Equal(t, tc.want, endpointForState(tc.api, tc.prior), name)
 	}
 }
+
+// TestToClusterResourceModelCmekID stores both API spellings of "no CMEK" as
+// null, whatever the prior state held.
+func TestToClusterResourceModelCmekID(t *testing.T) {
+	prior := clusterResourceModel{CmekID: types.StringValue("key-1")}
+	for name, tc := range map[string]struct {
+		api  *string
+		want types.String
+	}{
+		"key":   {api: util.Ptr("key-2"), want: types.StringValue("key-2")},
+		"empty": {api: util.Ptr(""), want: types.StringNull()},
+		"null":  {want: types.StringNull()},
+	} {
+		got := toClusterResourceModel(management.Cluster{CmekID: tc.api}, "", prior, types.StringNull())
+		require.Equal(t, tc.want, got.CmekID, name)
+	}
+}
+
+// TestModifyPlanKeepsNullCmekID plans an omitted cmek_id as null during an
+// update of a cluster without a CMEK, so the plan does not suggest a new key.
+func TestModifyPlanKeepsNullCmekID(t *testing.T) {
+	ctx := t.Context()
+	schemaResp := &resource.SchemaResponse{}
+	(&clusterResource{}).Schema(ctx, resource.SchemaRequest{}, schemaResp)
+	s := schemaResp.Schema
+
+	stored := validClusterPlan()
+	stored.ID = types.StringValue("283d4b0d-b0d6-485a-bc2d-a763c523c68a")
+	stored.MultiAZ = types.BoolValue(false)
+	stored.CmekID = types.StringNull()
+
+	for name, tc := range map[string]struct {
+		stateCmek, configCmek types.String
+		wantUnknown           bool
+		wantErr               string
+	}{
+		"omitted":                 {stateCmek: types.StringNull(), configCmek: types.StringNull()},
+		"configured unknown":      {stateCmek: types.StringNull(), configCmek: types.StringUnknown(), wantUnknown: true},
+		"omitted with stored key": {stateCmek: types.StringValue("key-1"), configCmek: types.StringNull(), wantUnknown: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stateModel := stored
+			stateModel.CmekID = tc.stateCmek
+			state := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+			require.False(t, state.Set(ctx, &stateModel).HasError())
+
+			// The framework marks an omitted computed value unknown when the
+			// resource has another change, here a resize.
+			planned := stateModel
+			planned.Size = types.StringValue("S-1")
+			planned.CmekID = types.StringUnknown()
+			plan := tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+			require.False(t, plan.Set(ctx, &planned).HasError())
+
+			configValue := tfsdk.Plan{Schema: s, Raw: plan.Raw.Copy()}
+			require.False(t, configValue.SetAttribute(ctx, path.Root("cmek_id"), tc.configCmek).HasError())
+			cfg := tfsdk.Config{Schema: s, Raw: configValue.Raw}
+
+			resp := &resource.ModifyPlanResponse{Plan: plan}
+			(&clusterResource{}).ModifyPlan(ctx, resource.ModifyPlanRequest{Plan: plan, State: state, Config: cfg}, resp)
+			require.False(t, resp.Diagnostics.HasError(), resp.Diagnostics)
+
+			var got types.String
+			require.False(t, resp.Plan.GetAttribute(ctx, path.Root("cmek_id"), &got).HasError())
+			require.Equal(t, tc.wantUnknown, got.IsUnknown())
+			if !tc.wantUnknown {
+				require.True(t, got.IsNull())
+			}
+		})
+	}
+}
