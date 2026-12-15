@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
@@ -77,8 +78,8 @@ func delegatedEntityResponseError(clusterID management.ClusterID, resp *manageme
 	case isRetryableStatus(code):
 		return retry.RetryableError(fmt.Errorf("failed to get delegated entities for cluster %s: status %s: %s", clusterID, http.StatusText(code), util.MaybeBody(resp)))
 	case code != http.StatusOK:
-		return retry.NonRetryableError(delegatedEntityAPIError(resp, nil))
-	case resp.JSON200 == nil:
+		return retry.NonRetryableError(util.StatusOK(resp, nil, delegatedEntityStatusOption(resp)))
+	case !hasDelegatedEntitiesList(resp.JSON200):
 		return retry.RetryableError(fmt.Errorf("failed to get delegated entities for cluster %s: status code OK but the response is not JSON (Content-Type %q)", clusterID, responseContentType(resp.HTTPResponse)))
 	default:
 		return nil
@@ -113,7 +114,7 @@ func waitErrorDetail(ctx context.Context, timeout time.Duration, stopped bool, e
 func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponsesInterface, clusterID management.ClusterID, entity string, timeout time.Duration) (management.DelegatedEntity, *util.SummaryWithDetailError) {
 	var result management.DelegatedEntity
 	notFound := newNotFoundTracker()
-	stopped := false
+	var stopped atomic.Bool
 	var lastCondition error
 
 	pollCtx, cancel := context.WithTimeout(ctx, timeout+pollGrace)
@@ -126,7 +127,7 @@ func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponse
 		}
 
 		if rerr := delegatedEntityResponseError(clusterID, resp, notFound); rerr != nil {
-			stopped = !rerr.Retryable
+			stopped.Store(!rerr.Retryable)
 			if rerr.Retryable {
 				lastCondition = rerr.Err
 			}
@@ -148,7 +149,7 @@ func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponse
 	}); err != nil {
 		return management.DelegatedEntity{}, &util.SummaryWithDetailError{
 			Summary: fmt.Sprintf("Failed to confirm delegated entity %q for cluster %s", entity, clusterID),
-			Detail:  waitErrorDetail(ctx, timeout, stopped, err, fmt.Sprintf("Delegated entity %q did not appear for cluster %s", entity, clusterID)),
+			Detail:  waitErrorDetail(ctx, timeout, stopped.Load(), err, fmt.Sprintf("Delegated entity %q did not appear for cluster %s", entity, clusterID)),
 		}
 	}
 
@@ -162,7 +163,7 @@ func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponse
 // window, that error is returned so Terraform preserves state.
 func readDelegatedEntities(ctx context.Context, c management.ClientWithResponsesInterface, clusterID management.ClusterID) (*management.GetV2ClustersClusterIDDelegatedEntitiesResponse, bool, *util.SummaryWithDetailError) {
 	listResp, err := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
-	if serr := delegatedEntityAPIError(listResp, err, util.ReturnNilOnNotFound); serr != nil {
+	if serr := util.StatusOK(listResp, err, util.ReturnNilOnNotFound, delegatedEntityStatusOption(listResp)); serr != nil {
 		return nil, false, serr
 	}
 
@@ -183,7 +184,7 @@ func readDelegatedEntities(ctx context.Context, c management.ClientWithResponses
 
 	pollErr := retry.RetryContext(pollCtx, delegatedEntityNotFoundGrace+pollGrace, func() *retry.RetryError {
 		resp, reqErr := c.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(pollCtx, clusterID)
-		if serr := delegatedEntityAPIError(resp, reqErr, util.ReturnNilOnNotFound); serr != nil {
+		if serr := util.StatusOK(resp, reqErr, util.ReturnNilOnNotFound, delegatedEntityStatusOption(resp)); serr != nil {
 			return retry.NonRetryableError(serr)
 		}
 

@@ -75,7 +75,7 @@ func (d *clusterIdentityDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	clusterID, perr := parseClusterID(data.ClusterID.ValueString())
+	clusterID, perr := util.ParseClusterID(data.ClusterID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddError(perr.Summary, perr.Detail)
 
@@ -83,7 +83,7 @@ func (d *clusterIdentityDataSource) Read(ctx context.Context, req datasource.Rea
 	}
 
 	identityResp, err := d.GetV2ClustersClusterIDIdentityWithResponse(ctx, clusterID)
-	if serr := delegatedEntityAPIError(identityResp, err, util.ReturnNilOnNotFound); serr != nil {
+	if serr := util.StatusOK(identityResp, err, util.ReturnNilOnNotFound, delegatedEntityStatusOption(identityResp)); serr != nil {
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return

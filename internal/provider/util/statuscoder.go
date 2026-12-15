@@ -95,6 +95,15 @@ func indicatesAccessDenied(body string) bool {
 		strings.Contains(body, "permission denied")
 }
 
+// IsAuthOrBillingForbidden reports whether a 403 response body indicates an
+// organization authorization or billing/credits failure rather than a
+// feature-specific refusal.
+func IsAuthOrBillingForbidden(body string) bool {
+	normalized := strings.ToLower(body)
+
+	return indicatesAccessDenied(normalized) || indicatesInsufficientCredits(normalized)
+}
+
 func ReturnNilOnNotFound(code int) (bool, *SummaryWithDetailError) {
 	if code == http.StatusNotFound {
 		return true, nil

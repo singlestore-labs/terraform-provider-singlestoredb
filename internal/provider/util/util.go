@@ -188,3 +188,17 @@ func ImportStatePassthroughID(ctx context.Context, req resource.ImportStateReque
 
 	resource.ImportStatePassthroughID(ctx, path.Root(config.IDAttribute), req, resp)
 }
+
+// ParseClusterID parses a cluster ID string as a UUID without panicking on a
+// malformed value, for example after a manual state edit.
+func ParseClusterID(value string) (uuid.UUID, *SummaryWithDetailError) {
+	id, err := uuid.Parse(value)
+	if err != nil {
+		return uuid.Nil, &SummaryWithDetailError{
+			Summary: "Invalid cluster ID",
+			Detail:  fmt.Sprintf("The cluster ID %q is not a valid UUID: %s.", value, err),
+		}
+	}
+
+	return id, nil
+}

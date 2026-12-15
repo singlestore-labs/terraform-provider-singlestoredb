@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -98,7 +97,7 @@ func (r *mtlsCABundleResource) Create(ctx context.Context, req resource.CreateRe
 		return
 	}
 
-	id, perr := parseClusterID(plan.ClusterID.ValueString())
+	id, perr := util.ParseClusterID(plan.ClusterID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("cluster_id"), perr.Summary, perr.Detail)
 
@@ -201,7 +200,7 @@ func (r *mtlsCABundleResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	id, perr := parseClusterID(state.ID.ValueString())
+	id, perr := util.ParseClusterID(state.ID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root(config.IDAttribute), perr.Summary, perr.Detail)
 
@@ -289,7 +288,7 @@ func (r *mtlsCABundleResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	id, perr := parseClusterID(state.ID.ValueString())
+	id, perr := util.ParseClusterID(state.ID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root(config.IDAttribute), perr.Summary, perr.Detail)
 
@@ -367,18 +366,6 @@ func (r *mtlsCABundleResource) observer(id management.ClusterID) func(context.Co
 
 func (r *mtlsCABundleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	util.ImportStatePassthroughID(ctx, req, resp)
-}
-
-func parseClusterID(value string) (uuid.UUID, *util.SummaryWithDetailError) {
-	id, err := uuid.Parse(value)
-	if err != nil {
-		return uuid.Nil, &util.SummaryWithDetailError{
-			Summary: "Invalid cluster ID",
-			Detail:  fmt.Sprintf("The cluster ID %q is not a valid UUID: %s.", value, err),
-		}
-	}
-
-	return id, nil
 }
 
 func noContentIsOK(code int) (bool, *util.SummaryWithDetailError) {

@@ -2,6 +2,8 @@ package delegatedentities
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -108,7 +110,7 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 	}
 
 	rawClusterID := plan.ClusterID.ValueString()
-	clusterID, perr := parseClusterID(rawClusterID)
+	clusterID, perr := util.ParseClusterID(rawClusterID)
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("cluster_id"), perr.Summary, perr.Detail)
 
@@ -117,34 +119,24 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 
 	entity := plan.Entity.ValueString()
 
-	// Check whether the entity is already registered so two Terraform
-	// configurations do not silently adopt and share ownership of one entry.
-	existingResp, err := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
-	if serr := delegatedEntityAPIError(existingResp, err); serr != nil {
-		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
-
-		return
-	}
-	if existingResp.JSON200 == nil {
-		uerr := unreadableDelegatedEntitiesError(clusterID, existingResp)
-		resp.Diagnostics.AddError(uerr.Summary, uerr.Detail)
-
-		return
-	}
-	if _, exists := findDelegatedEntity(*existingResp.JSON200, entity); exists {
-		resp.Diagnostics.AddError(
-			"Delegated entity already exists",
-			fmt.Sprintf("Delegated entity %q is already registered on cluster %s. Import it into Terraform state instead:\n\n"+
-				"  terraform import singlestoredb_delegated_entity.<name> %q", entity, rawClusterID, formatResourceID(rawClusterID, entity)),
-		)
-
+	if !r.ensureEntityNotRegistered(ctx, clusterID, rawClusterID, entity, resp) {
 		return
 	}
 
 	postResp, err := r.PostV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID, management.DelegatedEntitiesAppend{
 		Entities: []string{entity},
 	})
-	if serr := delegatedEntityAPIError(postResp, err); serr != nil {
+	if err != nil {
+		confirmed, recovered := r.reconcileAmbiguousPost(ctx, plan, rawClusterID, clusterID, entity, postResp, err, resp)
+		if !recovered {
+			return
+		}
+		state := toDelegatedEntityModel(rawClusterID, confirmed)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+
+		return
+	}
+	if serr := util.StatusOK(postResp, nil, delegatedEntityStatusOption(postResp)); serr != nil {
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
@@ -152,7 +144,7 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 
 	var confirmed management.DelegatedEntity
 	var found bool
-	if postResp.JSON200 != nil {
+	if hasDelegatedEntitiesList(postResp.JSON200) {
 		confirmed, found = findDelegatedEntity(*postResp.JSON200, entity)
 	}
 	if !found {
@@ -162,13 +154,7 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 			// POST already succeeded, so record the resource identity in state
 			// before returning the error. Terraform will mark it tainted rather
 			// than dropping it and failing on the next apply with "already exists".
-			partial := delegatedEntityResourceModel{
-				ID:        types.StringValue(formatResourceID(rawClusterID, entity)),
-				ClusterID: plan.ClusterID,
-				Entity:    plan.Entity,
-				CreatedAt: types.StringNull(),
-			}
-			resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
+			setPartialDelegatedEntityState(ctx, plan, rawClusterID, entity, resp)
 			resp.Diagnostics.AddError(werr.Summary, werr.Detail)
 
 			return
@@ -178,6 +164,98 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 	state := toDelegatedEntityModel(rawClusterID, confirmed)
 	diags = resp.State.Set(ctx, &state)
 	resp.Diagnostics.Append(diags...)
+}
+
+// ensureEntityNotRegistered checks whether the entity is already registered so
+// two Terraform configurations do not silently adopt and share ownership of one
+// entry.
+func (r *delegatedEntityResource) ensureEntityNotRegistered(
+	ctx context.Context,
+	clusterID management.ClusterID,
+	rawClusterID, entity string,
+	resp *resource.CreateResponse,
+) bool {
+	existingResp, err := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
+	if serr := util.StatusOK(existingResp, err, delegatedEntityStatusOption(existingResp)); serr != nil {
+		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
+
+		return false
+	}
+	if !hasDelegatedEntitiesList(existingResp.JSON200) {
+		uerr := unreadableDelegatedEntitiesError(clusterID, existingResp)
+		resp.Diagnostics.AddError(uerr.Summary, uerr.Detail)
+
+		return false
+	}
+	if _, exists := findDelegatedEntity(*existingResp.JSON200, entity); exists {
+		resp.Diagnostics.AddError(
+			"Delegated entity already exists",
+			fmt.Sprintf("Delegated entity %q is already registered on cluster %s. Import it into Terraform state instead:\n\n"+
+				"  terraform import singlestoredb_delegated_entity.<name> %q", entity, rawClusterID, formatResourceID(rawClusterID, entity)),
+		)
+
+		return false
+	}
+
+	return true
+}
+
+// reconcileAmbiguousPost handles a POST that returned a transport or response
+// decoding error. Because the server may have already registered the entity, it
+// checks GET first. If registration is confirmed, it returns the entity so
+// Create records full state. If POST received an HTTP 200 whose body could not
+// be decoded and GET did not confirm the entity, it records partial state so
+// Terraform taints the resource instead of orphaning it.
+func (r *delegatedEntityResource) reconcileAmbiguousPost(
+	ctx context.Context,
+	plan delegatedEntityResourceModel,
+	rawClusterID string,
+	clusterID management.ClusterID,
+	entity string,
+	postResp *management.PostV2ClustersClusterIDDelegatedEntitiesResponse,
+	postErr error,
+	resp *resource.CreateResponse,
+) (management.DelegatedEntity, bool) {
+	reconcileResp, getErr := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
+	if getErr == nil && reconcileResp.StatusCode() == http.StatusOK && hasDelegatedEntitiesList(reconcileResp.JSON200) {
+		if confirmed, ok := findDelegatedEntity(*reconcileResp.JSON200, entity); ok {
+			return confirmed, true
+		}
+	}
+
+	if (postResp != nil && postResp.StatusCode() == http.StatusOK) || isPost200DecodeError(postErr) {
+		setPartialDelegatedEntityState(ctx, plan, rawClusterID, entity, resp)
+	}
+
+	serr := util.StatusOK(postResp, postErr, delegatedEntityStatusOption(postResp))
+	resp.Diagnostics.AddError(serr.Summary, serr.Detail)
+
+	return management.DelegatedEntity{}, false
+}
+
+// isPost200DecodeError reports whether err came from JSON unmarshaling of a
+// 200 POST response. ParsePostV2ClustersClusterIDDelegatedEntitiesResponse only
+// calls json.Unmarshal on HTTP 200 and returns (nil, err) on decode failure.
+func isPost200DecodeError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+}
+
+func setPartialDelegatedEntityState(
+	ctx context.Context,
+	plan delegatedEntityResourceModel,
+	rawClusterID, entity string,
+	resp *resource.CreateResponse,
+) {
+	partial := delegatedEntityResourceModel{
+		ID:        types.StringValue(formatResourceID(rawClusterID, entity)),
+		ClusterID: plan.ClusterID,
+		Entity:    plan.Entity,
+		CreatedAt: types.StringNull(),
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &partial)...)
 }
 
 // Read refreshes the Terraform state with the latest delegated entity data.
@@ -190,7 +268,7 @@ func (r *delegatedEntityResource) Read(ctx context.Context, req resource.ReadReq
 	}
 
 	rawClusterID := state.ClusterID.ValueString()
-	clusterID, perr := parseClusterID(rawClusterID)
+	clusterID, perr := util.ParseClusterID(rawClusterID)
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("cluster_id"), perr.Summary, perr.Detail)
 
@@ -210,7 +288,7 @@ func (r *delegatedEntityResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	if listResp.JSON200 == nil {
+	if !hasDelegatedEntitiesList(listResp.JSON200) {
 		uerr := unreadableDelegatedEntitiesError(clusterID, listResp)
 		resp.Diagnostics.AddError(uerr.Summary, uerr.Detail)
 
@@ -244,7 +322,7 @@ func (r *delegatedEntityResource) Delete(ctx context.Context, req resource.Delet
 		return
 	}
 
-	clusterID, perr := parseClusterID(state.ClusterID.ValueString())
+	clusterID, perr := util.ParseClusterID(state.ClusterID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("cluster_id"), perr.Summary, perr.Detail)
 
@@ -292,7 +370,7 @@ func (r *delegatedEntityResource) Delete(ctx context.Context, req resource.Delet
 
 		return
 	default:
-		if serr := delegatedEntityAPIError(deleteResp, nil); serr != nil {
+		if serr := util.StatusOK(deleteResp, nil, delegatedEntityStatusOption(deleteResp)); serr != nil {
 			resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 		}
 	}

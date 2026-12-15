@@ -67,7 +67,7 @@ func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 			require.Equal(t, []string{entityA}, *body.Entities)
 
 			mu.Lock()
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			mu.Unlock()
 
 			w.WriteHeader(http.StatusNoContent)
@@ -103,7 +103,7 @@ func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 			require.Equal(t, []string{entityB}, *body.Entities)
 
 			mu.Lock()
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			mu.Unlock()
 
 			w.WriteHeader(http.StatusNoContent)
@@ -216,7 +216,7 @@ func TestDelegatedEntityDriftRemovedExternally(t *testing.T) {
 			_, err := w.Write(testutil.MustJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			require.Failf(t, "unexpected method", "%s %s", r.Method, r.URL.Path)
@@ -240,7 +240,7 @@ func TestDelegatedEntityDriftRemovedExternally(t *testing.T) {
 			{
 				PreConfig: func() {
 					mu.Lock()
-					stored = nil
+					stored = []management.DelegatedEntity{}
 					mu.Unlock()
 				},
 				Config:             examples.DelegatedEntityResource,
@@ -279,7 +279,7 @@ func TestDelegatedEntityReadClusterNotFoundRemovesState(t *testing.T) {
 			_, err := w.Write(testutil.MustJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
@@ -343,7 +343,7 @@ func TestDelegatedEntityDelete207Failed(t *testing.T) {
 
 				return
 			}
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
@@ -445,7 +445,7 @@ func TestDelegatedEntityPreservesClusterIDCasing(t *testing.T) {
 			_, err := w.Write(testutil.MustJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
@@ -558,7 +558,7 @@ func TestDelegatedEntityDeleteAlreadyAbsent(t *testing.T) {
 					_, err := w.Write(testutil.MustJSON(stored))
 					require.NoError(t, err)
 				case http.MethodDelete:
-					stored = nil
+					stored = []management.DelegatedEntity{}
 					if tc.deleteBody != "" {
 						w.Header().Add("Content-Type", "application/json")
 					}
@@ -639,7 +639,7 @@ func TestDelegatedEntityReadTransient404PreservesState(t *testing.T) {
 			_, err := w.Write(testutil.MustJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
-			stored = nil
+			stored = []management.DelegatedEntity{}
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
@@ -664,4 +664,187 @@ func TestDelegatedEntityReadTransient404PreservesState(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestDelegatedEntityCreatePrecheckNullJSONFailsWithoutPost(t *testing.T) {
+	postCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCalls++
+		}
+		w.Header().Add("Content-Type", "application/json")
+		_, err := w.Write([]byte(`null`))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:      examples.DelegatedEntityResource,
+				ExpectError: regexp.MustCompile(`without a JSON list`),
+			},
+		},
+	})
+
+	require.Equal(t, 0, postCalls, "POST must not be called when precheck GET returns JSON null")
+}
+
+func TestDelegatedEntityReadNullJSONPreservesState(t *testing.T) {
+	entity := testDelegatedEntity
+	createdAt := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	stored := []management.DelegatedEntity{}
+	returnNullOnGet := false
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Add("Content-Type", "application/json")
+			if returnNullOnGet {
+				returnNullOnGet = false
+				_, err := w.Write([]byte(`null`))
+				require.NoError(t, err)
+
+				return
+			}
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodPost:
+			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
+			w.Header().Add("Content-Type", "application/json")
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodDelete:
+			stored = []management.DelegatedEntity{}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: examples.DelegatedEntityResource,
+			},
+			{
+				PreConfig: func() {
+					mu.Lock()
+					returnNullOnGet = true
+					mu.Unlock()
+				},
+				Config:      examples.DelegatedEntityResource,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`without a JSON list`),
+			},
+			{
+				// Resource must still be in state (no recreate planned).
+				Config:   examples.DelegatedEntityResource,
+				PlanOnly: true,
+			},
+		},
+	})
+}
+
+func TestDelegatedEntityCreateReconcilesAmbiguousPostError(t *testing.T) {
+	entity := testDelegatedEntity
+	createdAt := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	stored := []management.DelegatedEntity{}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Add("Content-Type", "application/json")
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodPost:
+			// Simulate the server registering the entity and then dropping the connection.
+			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+		case http.MethodDelete:
+			stored = []management.DelegatedEntity{}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: examples.DelegatedEntityResource,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "entity", entity),
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "created_at", createdAt.Format(time.RFC3339)),
+				),
+			},
+		},
+	})
+}
+
+func TestDelegatedEntityCreateDecodeErrorOn200RecordsPartialState(t *testing.T) {
+	var mu sync.Mutex
+	getCalls := 0
+	deleteCalls := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			getCalls++
+			if getCalls == 1 {
+				w.Header().Add("Content-Type", "application/json")
+				_, err := w.Write([]byte(`[]`))
+				require.NoError(t, err)
+
+				return
+			}
+			// Reconciliation GET fails after POST returned 200 with malformed JSON.
+			w.WriteHeader(http.StatusBadRequest)
+		case http.MethodPost:
+			w.Header().Add("Content-Type", "application/json")
+			_, err := w.Write([]byte(`{not-json`))
+			require.NoError(t, err)
+		case http.MethodDelete:
+			deleteCalls++
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:      examples.DelegatedEntityResource,
+				ExpectError: regexp.MustCompile(`SingleStore API client call failed`),
+			},
+		},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, deleteCalls, "partial state must be recorded so Terraform cleans up the tainted resource")
 }
