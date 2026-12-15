@@ -13,7 +13,10 @@ import (
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/util"
 )
 
-const pollGrace = 30 * time.Second
+const (
+	pollGrace                           = 30 * time.Second
+	delegatedEntityPostReconcileTimeout = 15 * time.Second
+)
 
 // delegatedEntityNotFoundGrace is how long Read and post-create waits tolerate
 // consecutive 404 responses before concluding the cluster is gone. It is a

@@ -202,10 +202,11 @@ func (r *delegatedEntityResource) ensureEntityNotRegistered(
 
 // reconcileAmbiguousPost handles a POST that returned a transport or response
 // decoding error. Because the server may have already registered the entity, it
-// checks GET first. If registration is confirmed, it returns the entity so
-// Create records full state. If POST received an HTTP 200 whose body could not
-// be decoded and GET did not confirm the entity, it records partial state so
-// Terraform taints the resource instead of orphaning it.
+// polls GET for a bounded window before failing. If registration is confirmed,
+// it returns the entity so Create records full state. If POST received an HTTP
+// 200 whose body could not be decoded, or if GET cannot confirm the entity is
+// absent, it records partial state so Terraform taints the resource instead of
+// orphaning it.
 func (r *delegatedEntityResource) reconcileAmbiguousPost(
 	ctx context.Context,
 	plan delegatedEntityResourceModel,
@@ -216,14 +217,16 @@ func (r *delegatedEntityResource) reconcileAmbiguousPost(
 	postErr error,
 	resp *resource.CreateResponse,
 ) (management.DelegatedEntity, bool) {
-	reconcileResp, getErr := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
-	if getErr == nil && reconcileResp.StatusCode() == http.StatusOK && hasDelegatedEntitiesList(reconcileResp.JSON200) {
-		if confirmed, ok := findDelegatedEntity(*reconcileResp.JSON200, entity); ok {
-			return confirmed, true
-		}
+	confirmed, werr := waitForDelegatedEntity(ctx, r.ClientWithResponsesInterface, clusterID, entity, delegatedEntityPostReconcileTimeout)
+	if werr == nil {
+		return confirmed, true
 	}
 
 	if (postResp != nil && postResp.StatusCode() == http.StatusOK) || isPost200DecodeError(postErr) {
+		setPartialDelegatedEntityState(ctx, plan, rawClusterID, entity, resp)
+	} else if found, ok, confirmedAbsent := r.checkDelegatedEntityPresence(ctx, clusterID, entity); ok {
+		return found, true
+	} else if !confirmedAbsent {
 		setPartialDelegatedEntityState(ctx, plan, rawClusterID, entity, resp)
 	}
 
@@ -231,6 +234,22 @@ func (r *delegatedEntityResource) reconcileAmbiguousPost(
 	resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 	return management.DelegatedEntity{}, false
+}
+
+func (r *delegatedEntityResource) checkDelegatedEntityPresence(
+	ctx context.Context,
+	clusterID management.ClusterID,
+	entity string,
+) (management.DelegatedEntity, bool, bool) {
+	checkResp, err := r.GetV2ClustersClusterIDDelegatedEntitiesWithResponse(ctx, clusterID)
+	if err != nil || checkResp.StatusCode() != http.StatusOK || !hasDelegatedEntitiesList(checkResp.JSON200) {
+		return management.DelegatedEntity{}, false, false
+	}
+	if found, ok := findDelegatedEntity(*checkResp.JSON200, entity); ok {
+		return found, true, false
+	}
+
+	return management.DelegatedEntity{}, false, true
 }
 
 // isPost200DecodeError reports whether err came from JSON unmarshaling of a

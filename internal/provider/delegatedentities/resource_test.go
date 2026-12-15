@@ -848,3 +848,118 @@ func TestDelegatedEntityCreateDecodeErrorOn200RecordsPartialState(t *testing.T) 
 	defer mu.Unlock()
 	require.Equal(t, 1, deleteCalls, "partial state must be recorded so Terraform cleans up the tainted resource")
 }
+
+func TestDelegatedEntityCreateReconcilesEventualConsistencyAfterPostDrop(t *testing.T) {
+	entity := testDelegatedEntity
+	createdAt := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+
+	var mu sync.Mutex
+	stored := []management.DelegatedEntity{}
+	reconcileGets := 0
+	postDropped := false
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Add("Content-Type", "application/json")
+			if postDropped {
+				reconcileGets++
+				if reconcileGets == 1 {
+					// First reconciliation GET misses due to eventual consistency.
+					_, err := w.Write([]byte(`[]`))
+					require.NoError(t, err)
+
+					return
+				}
+			}
+			_, err := w.Write(testutil.MustJSON(stored))
+			require.NoError(t, err)
+		case http.MethodPost:
+			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
+			postDropped = true
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			_ = conn.Close()
+		case http.MethodDelete:
+			stored = []management.DelegatedEntity{}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: examples.DelegatedEntityResource,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "entity", entity),
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "created_at", createdAt.Format(time.RFC3339)),
+				),
+			},
+		},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, reconcileGets, 2, "reconciliation must retry GET after an initial eventual-consistency miss")
+}
+
+func TestDelegatedEntityCreateAmbiguousPostWithFailedReconcileRecordsPartialState(t *testing.T) {
+	var mu sync.Mutex
+	getCalls := 0
+	deleteCalls := 0
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			getCalls++
+			if getCalls == 1 {
+				w.Header().Add("Content-Type", "application/json")
+				_, err := w.Write([]byte(`[]`))
+				require.NoError(t, err)
+
+				return
+			}
+			// Reconciliation GET cannot confirm absence.
+			w.WriteHeader(http.StatusBadRequest)
+		case http.MethodPost:
+			// Truncated 200 body triggers io.ErrUnexpectedEOF (not json.SyntaxError).
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, buf, err := hj.Hijack()
+			require.NoError(t, err)
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n[{\"entity\":")
+			_ = buf.Flush()
+			_ = conn.Close()
+		case http.MethodDelete:
+			deleteCalls++
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config:      examples.DelegatedEntityResource,
+				ExpectError: regexp.MustCompile(`SingleStore API client call failed`),
+			},
+		},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 1, deleteCalls, "partial state must be recorded when POST fails ambiguously and GET cannot confirm absence")
+}
