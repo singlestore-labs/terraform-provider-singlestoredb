@@ -1089,7 +1089,7 @@ const (
 // mtlsIntegrationConfig is a cluster with a CA bundle, followed by extra HCL.
 // Go's %q escapes are valid HCL escapes, and PEM has no ${ or %{ sequences.
 func mtlsIntegrationConfig(caBundle string, extra ...string) string {
-	cfg := withoutOutputs(examples.ClustersResource) + fmt.Sprintf(`
+	cfg := testutil.WithoutOutputs(examples.ClustersResource) + fmt.Sprintf(`
 resource "singlestoredb_mtls_ca_bundle" "this" {
   cluster_id = singlestoredb_cluster.this.id
   ca_bundle  = %q
@@ -1100,24 +1100,6 @@ resource "singlestoredb_mtls_ca_bundle" "this" {
 	}
 
 	return cfg
-}
-
-// withoutOutputs drops output blocks. An import step runs in a separate
-// working directory with only the imported resource, so outputs that refer to
-// the cluster are null and the test harness fails to read the state.
-func withoutOutputs(cfg string) string {
-	file, diags := hclwrite.ParseConfig([]byte(cfg), "", hcl.InitialPos)
-	if diags.HasErrors() {
-		panic(diags)
-	}
-
-	for _, block := range file.Body().Blocks() {
-		if block.Type() == "output" {
-			file.Body().RemoveBlock(block)
-		}
-	}
-
-	return string(file.Bytes())
 }
 
 // mtlsUserHCL creates, as admin, a user with no password that can log in only

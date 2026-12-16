@@ -302,3 +302,22 @@ func resourceTypeName(name string) string {
 func dataSourceTypeName(name string) string {
 	return strings.Join([]string{config.ProviderName, name}, "_")
 }
+
+// WithoutOutputs drops output blocks from an HCL config. An ImportState step
+// runs in a separate working directory with only the imported resource, so
+// outputs referencing other resources (such as a cluster) evaluate to null and
+// cause the test harness to fail with "unexpected output type: <nil>".
+func WithoutOutputs(cfg string) string {
+	file, diags := hclwrite.ParseConfig([]byte(cfg), "", hcl.InitialPos)
+	if diags.HasErrors() {
+		panic(diags)
+	}
+
+	for _, block := range file.Body().Blocks() {
+		if block.Type() == "output" {
+			file.Body().RemoveBlock(block)
+		}
+	}
+
+	return string(file.Bytes())
+}
