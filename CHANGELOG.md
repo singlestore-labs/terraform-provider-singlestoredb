@@ -22,6 +22,12 @@
 
 - Update `singlestore-go/management` to v1.2.185-dev.
 
+## Unreleased
+
+### Fixed
+
+- The provider no longer resends a POST request after a 5xx response or a connection error that occurs once the request was sent. A create that succeeded on the server but returned an error could otherwise be sent again and create a duplicate resource that Terraform does not track. POST requests are still retried on 429 and when the connection cannot be established. GET, PATCH, PUT, and DELETE keep the existing retries.
+
 ## v0.2.0 - 2026-11-19
 
 ### Deprecated
