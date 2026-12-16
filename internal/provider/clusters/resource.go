@@ -590,7 +590,7 @@ func (r *clusterResource) Read(ctx context.Context, req resource.ReadRequest, re
 		return
 	}
 
-	id, perr := parseClusterID(state.ID.ValueString())
+	id, perr := util.ParseClusterID(state.ID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root(config.IDAttribute), perr.Summary, perr.Detail)
 
@@ -751,7 +751,7 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 
-	id, perr := parseClusterID(state.ID.ValueString())
+	id, perr := util.ParseClusterID(state.ID.ValueString())
 	if perr != nil {
 		resp.Diagnostics.AddAttributeError(path.Root(config.IDAttribute), perr.Summary, perr.Detail)
 
@@ -770,20 +770,6 @@ func (r *clusterResource) Delete(ctx context.Context, req resource.DeleteRequest
 	if werr := waitTerminated(ctx, r.ClientWithResponsesInterface, id, config.ClusterDeletionTimeout); werr != nil {
 		resp.Diagnostics.AddError(werr.Summary, werr.Detail)
 	}
-}
-
-// parseClusterID parses a cluster ID from state without panicking on a bad value,
-// for example after a manual state edit.
-func parseClusterID(value string) (uuid.UUID, *util.SummaryWithDetailError) {
-	id, err := uuid.Parse(value)
-	if err != nil {
-		return uuid.UUID{}, &util.SummaryWithDetailError{
-			Summary: "Invalid cluster ID",
-			Detail:  fmt.Sprintf("The cluster ID %q is not a valid UUID: %s", value, err),
-		}
-	}
-
-	return id, nil
 }
 
 // Configure adds the provider configured client to the resource.

@@ -15,6 +15,7 @@ import (
 	"github.com/singlestore-labs/singlestore-go/management"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/clusters"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/config"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/delegatedentities"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/flow"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/invitations"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
@@ -187,6 +188,7 @@ func (p *singlestoreProvider) DataSources(_ context.Context) []func() datasource
 		sql.NewDataSourceQuery,
 		clusters.NewDataSourceList,
 		clusters.NewDataSourceGet,
+		delegatedentities.NewDataSourceIdentity,
 	}
 }
 
@@ -208,6 +210,7 @@ func (p *singlestoreProvider) Resources(_ context.Context) []func() resource.Res
 		sql.NewResource,
 		clusters.NewResource,
 		mtlscabundles.NewResource,
+		delegatedentities.NewResource,
 	}
 }
 

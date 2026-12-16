@@ -32,7 +32,7 @@ func applyClusterConfigOrToggleSuspension(ctx context.Context, c management.Clie
 
 	// Refresh keeps PENDING clusters in state. Wait until a suspend, resume, or
 	// scale already in progress finishes before sending another change.
-	id, perr := parseClusterID(plan.ID.ValueString())
+	id, perr := util.ParseClusterID(plan.ID.ValueString())
 	if perr != nil {
 		return clusterResourceModel{}, perr
 	}
