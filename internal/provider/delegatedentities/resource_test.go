@@ -24,6 +24,10 @@ import (
 
 const testDelegatedEntity = "arn:aws:iam::123456789012:role/singlestore-s3-ro"
 
+func mustDelegatedEntitiesJSON(entities []management.DelegatedEntity) []byte {
+	return testutil.MustJSON(management.DelegatedEntitiesResult{Entities: entities})
+}
+
 func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
 	entityA := testDelegatedEntity
@@ -52,7 +56,7 @@ func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 			mu.Unlock()
 
 			w.Header().Add("Content-Type", "application/json")
-			_, err = w.Write(testutil.MustJSON(resp))
+			_, err = w.Write(mustDelegatedEntitiesJSON(resp))
 			require.NoError(t, err)
 		},
 		// Step 2: DELETE entityA (Forces replacement)
@@ -88,7 +92,7 @@ func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 			mu.Unlock()
 
 			w.Header().Add("Content-Type", "application/json")
-			_, err = w.Write(testutil.MustJSON(resp))
+			_, err = w.Write(mustDelegatedEntitiesJSON(resp))
 			require.NoError(t, err)
 		},
 		// Final destroy: DELETE entityB
@@ -116,7 +120,7 @@ func TestDelegatedEntityLifecycleAndReplace(t *testing.T) {
 			resp := slices.Clone(stored)
 			mu.Unlock()
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(resp))
+			_, err := w.Write(mustDelegatedEntitiesJSON(resp))
 			require.NoError(t, err)
 
 			return
@@ -174,7 +178,7 @@ func TestDelegatedEntityAlreadyExistsOnCreate(t *testing.T) {
 		require.Equal(t, http.MethodGet, r.Method, "POST must not be called when entity already exists")
 		require.Equal(t, fmt.Sprintf("/v2/clusters/%s/delegatedEntities", clusterID), r.URL.Path)
 		w.Header().Add("Content-Type", "application/json")
-		_, err := w.Write(testutil.MustJSON([]management.DelegatedEntity{
+		_, err := w.Write(mustDelegatedEntitiesJSON([]management.DelegatedEntity{
 			{Entity: entity, CreatedAt: createdAt},
 		}))
 		require.NoError(t, err)
@@ -208,12 +212,12 @@ func TestDelegatedEntityDriftRemovedExternally(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			stored = []management.DelegatedEntity{}
@@ -271,12 +275,12 @@ func TestDelegatedEntityReadClusterNotFoundRemovesState(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			stored = []management.DelegatedEntity{}
@@ -326,12 +330,12 @@ func TestDelegatedEntityDelete207Failed(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			if failDelete {
@@ -398,7 +402,7 @@ func TestDelegatedEntityCreateErrorMappings(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					w.Header().Add("Content-Type", "application/json")
-					_, err := w.Write([]byte("[]"))
+					_, err := w.Write([]byte(`{"entities":[]}`))
 					require.NoError(t, err)
 
 					return
@@ -437,12 +441,12 @@ func TestDelegatedEntityPreservesClusterIDCasing(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			stored = []management.DelegatedEntity{}
@@ -481,7 +485,7 @@ func TestDelegatedEntityCreateWaitFailureRecordsPartialState(t *testing.T) {
 		case http.MethodGet:
 			if !postCalled {
 				w.Header().Add("Content-Type", "application/json")
-				_, err := w.Write([]byte("[]"))
+				_, err := w.Write([]byte(`{"entities":[]}`))
 				require.NoError(t, err)
 
 				return
@@ -492,7 +496,7 @@ func TestDelegatedEntityCreateWaitFailureRecordsPartialState(t *testing.T) {
 			postCalled = true
 			// Return empty list so Create enters waitForDelegatedEntity.
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write([]byte("[]"))
+			_, err := w.Write([]byte(`{"entities":[]}`))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			deleteCalled = true
@@ -550,12 +554,12 @@ func TestDelegatedEntityDeleteAlreadyAbsent(t *testing.T) {
 				switch r.Method {
 				case http.MethodGet:
 					w.Header().Add("Content-Type", "application/json")
-					_, err := w.Write(testutil.MustJSON(stored))
+					_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 					require.NoError(t, err)
 				case http.MethodPost:
 					stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 					w.Header().Add("Content-Type", "application/json")
-					_, err := w.Write(testutil.MustJSON(stored))
+					_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 					require.NoError(t, err)
 				case http.MethodDelete:
 					stored = []management.DelegatedEntity{}
@@ -631,12 +635,12 @@ func TestDelegatedEntityReadTransient404PreservesState(t *testing.T) {
 				return
 			}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			stored = []management.DelegatedEntity{}
@@ -714,12 +718,12 @@ func TestDelegatedEntityReadNullJSONPreservesState(t *testing.T) {
 
 				return
 			}
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodDelete:
 			stored = []management.DelegatedEntity{}
@@ -768,7 +772,7 @@ func TestDelegatedEntityCreateReconcilesAmbiguousPostError(t *testing.T) {
 		switch r.Method {
 		case http.MethodGet:
 			w.Header().Add("Content-Type", "application/json")
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			// Simulate the server registering the entity and then dropping the connection.
@@ -814,7 +818,7 @@ func TestDelegatedEntityCreateDecodeErrorOn200RecordsPartialState(t *testing.T) 
 			getCalls++
 			if getCalls == 1 {
 				w.Header().Add("Content-Type", "application/json")
-				_, err := w.Write([]byte(`[]`))
+				_, err := w.Write([]byte(`{"entities":[]}`))
 				require.NoError(t, err)
 
 				return
@@ -868,13 +872,13 @@ func TestDelegatedEntityCreateReconcilesEventualConsistencyAfterPostDrop(t *test
 				reconcileGets++
 				if reconcileGets == 1 {
 					// First reconciliation GET misses due to eventual consistency.
-					_, err := w.Write([]byte(`[]`))
+					_, err := w.Write([]byte(`{"entities":[]}`))
 					require.NoError(t, err)
 
 					return
 				}
 			}
-			_, err := w.Write(testutil.MustJSON(stored))
+			_, err := w.Write(mustDelegatedEntitiesJSON(stored))
 			require.NoError(t, err)
 		case http.MethodPost:
 			stored = []management.DelegatedEntity{{Entity: entity, CreatedAt: createdAt}}
@@ -924,7 +928,7 @@ func TestDelegatedEntityCreateAmbiguousPostWithFailedReconcileRecordsPartialStat
 			getCalls++
 			if getCalls == 1 {
 				w.Header().Add("Content-Type", "application/json")
-				_, err := w.Write([]byte(`[]`))
+				_, err := w.Write([]byte(`{"entities":[]}`))
 				require.NoError(t, err)
 
 				return

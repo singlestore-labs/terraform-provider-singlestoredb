@@ -37,8 +37,8 @@ func formatResourceID(clusterID, entity string) string {
 	return fmt.Sprintf("%s/%s", clusterID, entity)
 }
 
-func hasDelegatedEntitiesList(list *[]management.DelegatedEntity) bool {
-	return list != nil && *list != nil
+func hasDelegatedEntitiesList(result *management.DelegatedEntitiesResult) bool {
+	return result != nil && result.Entities != nil
 }
 
 func findDelegatedEntity(entities []management.DelegatedEntity, entity string) (management.DelegatedEntity, bool) {

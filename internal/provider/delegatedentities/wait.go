@@ -135,9 +135,9 @@ func waitForDelegatedEntity(ctx context.Context, c management.ClientWithResponse
 			return rerr
 		}
 
-		found, ok := findDelegatedEntity(*resp.JSON200, entity)
+		found, ok := findDelegatedEntity(resp.JSON200.Entities, entity)
 		if !ok {
-			condErr := fmt.Errorf("delegated entity %q not yet present for cluster %s (observed %d delegated entities)", entity, clusterID, len(*resp.JSON200))
+			condErr := fmt.Errorf("delegated entity %q not yet present for cluster %s (observed %d delegated entities)", entity, clusterID, len(resp.JSON200.Entities))
 			lastCondition = condErr
 
 			return retry.RetryableError(condErr)

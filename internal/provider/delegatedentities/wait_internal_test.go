@@ -55,9 +55,9 @@ func TestParseImportID(t *testing.T) {
 
 func TestDelegatedEntityResponseErrorDecisionTable(t *testing.T) {
 	clusterID := uuid.MustParse("aabbccdd-eeff-1234-5678-90abcdef1234")
-	emptyList := []management.DelegatedEntity{}
+	emptyResult := management.DelegatedEntitiesResult{Entities: []management.DelegatedEntity{}}
 
-	makeResp := func(status int, contentType string, json200 *[]management.DelegatedEntity) *management.GetV2ClustersClusterIDDelegatedEntitiesResponse {
+	makeResp := func(status int, contentType string, json200 *management.DelegatedEntitiesResult) *management.GetV2ClustersClusterIDDelegatedEntitiesResponse {
 		hdr := http.Header{}
 		if contentType != "" {
 			hdr.Set("Content-Type", contentType)
@@ -131,7 +131,7 @@ func TestDelegatedEntityResponseErrorDecisionTable(t *testing.T) {
 	})
 
 	t.Run("200 valid JSON returns nil", func(t *testing.T) {
-		rerr := delegatedEntityResponseError(clusterID, makeResp(http.StatusOK, "application/json", &emptyList), newNotFoundTracker())
+		rerr := delegatedEntityResponseError(clusterID, makeResp(http.StatusOK, "application/json", &emptyResult), newNotFoundTracker())
 		require.Nil(t, rerr)
 	})
 }
@@ -145,11 +145,11 @@ func TestWaitForDelegatedEntityEventuallyAppears(t *testing.T) {
 		n := calls.Add(1)
 		w.Header().Add("Content-Type", "application/json")
 		if n < 2 {
-			_, _ = w.Write([]byte(`[]`))
+			_, _ = w.Write([]byte(`{"entities":[]}`))
 
 			return
 		}
-		_, _ = w.Write([]byte(`[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]`))
+		_, _ = w.Write([]byte(`{"entities":[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -187,7 +187,7 @@ func TestWaitForDelegatedEntityTimeoutIncludesLastState(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Add("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[]`))
+		_, _ = w.Write([]byte(`{"entities":[]}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -216,7 +216,7 @@ func TestWaitForDelegatedEntityRetriesNetworkError(t *testing.T) {
 			return
 		}
 		w.Header().Add("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]`))
+		_, _ = w.Write([]byte(`{"entities":[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -270,7 +270,7 @@ func TestReadDelegatedEntitiesTransient404Recovers(t *testing.T) {
 			return
 		}
 		w.Header().Add("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]`))
+		_, _ = w.Write([]byte(`{"entities":[{"entity":"arn:aws:iam::123456789012:role/singlestore-s3-ro","createdAt":"2026-11-30T10:00:00Z"}]}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -282,7 +282,7 @@ func TestReadDelegatedEntitiesTransient404Recovers(t *testing.T) {
 	require.False(t, notFound)
 	require.NotNil(t, resp)
 	require.NotNil(t, resp.JSON200)
-	require.Len(t, *resp.JSON200, 1)
+	require.Len(t, resp.JSON200.Entities, 1)
 	require.GreaterOrEqual(t, calls.Load(), int32(2))
 }
 

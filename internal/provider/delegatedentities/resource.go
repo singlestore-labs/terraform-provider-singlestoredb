@@ -145,7 +145,7 @@ func (r *delegatedEntityResource) Create(ctx context.Context, req resource.Creat
 	var confirmed management.DelegatedEntity
 	var found bool
 	if hasDelegatedEntitiesList(postResp.JSON200) {
-		confirmed, found = findDelegatedEntity(*postResp.JSON200, entity)
+		confirmed, found = findDelegatedEntity(postResp.JSON200.Entities, entity)
 	}
 	if !found {
 		var werr *util.SummaryWithDetailError
@@ -187,7 +187,7 @@ func (r *delegatedEntityResource) ensureEntityNotRegistered(
 
 		return false
 	}
-	if _, exists := findDelegatedEntity(*existingResp.JSON200, entity); exists {
+	if _, exists := findDelegatedEntity(existingResp.JSON200.Entities, entity); exists {
 		resp.Diagnostics.AddError(
 			"Delegated entity already exists",
 			fmt.Sprintf("Delegated entity %q is already registered on cluster %s. Import it into Terraform state instead:\n\n"+
@@ -245,7 +245,7 @@ func (r *delegatedEntityResource) checkDelegatedEntityPresence(
 	if err != nil || checkResp.StatusCode() != http.StatusOK || !hasDelegatedEntitiesList(checkResp.JSON200) {
 		return management.DelegatedEntity{}, false, false
 	}
-	if found, ok := findDelegatedEntity(*checkResp.JSON200, entity); ok {
+	if found, ok := findDelegatedEntity(checkResp.JSON200.Entities, entity); ok {
 		return found, true, false
 	}
 
@@ -314,7 +314,7 @@ func (r *delegatedEntityResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 
-	found, ok := findDelegatedEntity(*listResp.JSON200, state.Entity.ValueString())
+	found, ok := findDelegatedEntity(listResp.JSON200.Entities, state.Entity.ValueString())
 	if !ok {
 		// Entity was removed outside Terraform; drop from state so plan recreates it.
 		resp.State.RemoveResource(ctx)
