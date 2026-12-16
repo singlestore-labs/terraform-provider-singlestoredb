@@ -217,7 +217,7 @@ func (r *delegatedEntityResource) reconcileAmbiguousPost(
 	postErr error,
 	resp *resource.CreateResponse,
 ) (management.DelegatedEntity, bool) {
-	confirmed, werr := waitForDelegatedEntity(ctx, r.ClientWithResponsesInterface, clusterID, entity, delegatedEntityPostReconcileTimeout)
+	confirmed, werr := waitForDelegatedEntity(ctx, r.ClientWithResponsesInterface, clusterID, entity, config.DelegatedEntityCreationTimeout)
 	if werr == nil {
 		return confirmed, true
 	}
