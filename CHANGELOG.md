@@ -4,6 +4,7 @@
 
 ### Added
 
+- `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region
 - `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID.
 
 ### Dependencies

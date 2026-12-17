@@ -166,6 +166,7 @@ func (p *singlestoreProvider) DataSources(_ context.Context) []func() datasource
 	return []func() datasource.DataSource{
 		regions.NewDataSourceList,
 		regions_v2.NewDataSourceList,
+		regions_v2.NewDataSourceCmekInfo,
 		workspacegroups.NewDataSourceList,
 		workspacegroups.NewDataSourceGet,
 		workspaces.NewDataSourceList,
