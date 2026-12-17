@@ -48,40 +48,62 @@ export PATH="$HOME/go/bin:$PATH"
 
 ### Workflow
 
-1. **Probe the Management API first.** Exercise create, read, each update, and delete (including delete while provisioning) by hand. Note quirks: omitted fields, ambiguous states, POST vs PATCH differences.
-2. **Write a short spec and get it reviewed before coding.** Cover endpoints and quirks; schema (type, Required/Optional/Computed, default, RequiresReplace, Sensitive, unknown at plan); create/update order of operations; wait behavior; read/drift; import; tests. Settle schema decisions there, not in follow-up commits.
-3. **Follow an existing resource.** `internal/provider/workspacegroups/resource.go` (~800 lines) is the reference for structure and size; split anything larger before opening the PR. Comments say why, not what.
+1. **Probe the Management API first.** Exercise create, read, each update, and delete (including during provisioning) by hand. Note quirks (omitted fields, ambiguous states, POST vs PATCH differences), time async operations, and repeat each POST to see what a retry returns.
+2. **Write a short spec and get it reviewed (human or fresh subagent) before coding.** Keep it in the PR/issue description, not the repo. Cover endpoints and quirks, schema (Required/Optional/Computed, defaults, RequiresReplace, Sensitive, unknown at plan, equivalent spellings), create/update order, waits, read/drift, import, tests, and:
+   - **Ownership:** what Read/Delete do when the remote object differs from state (especially singletons without their own ID).
+   - **Unknown outcomes:** what Create saves and what the next apply/destroy does when a mutating call's result is unknown (lost response after retries, timed-out wait).
+   - **Ambiguous responses:** how to tell "ours is in place" from "nothing is there" when one status means both.
+   - **Timeouts** derived from probed timings.
+
+   If a finding challenges a spec decision (including timeouts), update the spec and get it re-reviewed before changing code.
+3. **Follow an existing resource.** `internal/provider/workspacegroups/resource.go` (~800 lines) is the reference for structure and size; split anything larger. Comments say why, not what. Add extra lookups, grace windows, or private state only for a spec-named scenario with a test.
 4. **Keep PRs focused.** Shared refactors go in their own PR first. CI, coverage, and workflow changes never go in a feature PR.
-5. **Review locally against the checklist below, then push.** When review finds a bug, search for the same pattern elsewhere, fix every site, add a test, and push the fixes together.
-6. **Commit in reviewable steps** (schema → create/read/delete → update → wait → docs). Subjects say what changed, not "cleanup" or "nits".
+5. **Review against the checklist, then get an independent review of spec + code before opening the PR.**
+   - Always fix untracked remote objects, deletion of foreign objects, and wrong state. Recoverable cases with a clear error may be documented instead; record declines in the spec.
+   - On a second finding in the same area, stop patching: rewrite its `state × response → action` decision table, re-check prior findings against it, then update the code.
+   - Search for the same bug pattern elsewhere and fix every site together.
+   - Keep a named regression test for every fixed finding.
+6. **Commit in reviewable steps** (schema → create/read/delete → update → wait → docs) with subjects that say what changed.
 
 ### Checklist
 
 **Plan time**
-- Any attribute can be unknown, including whole collections. Unknown is neither "changed" nor "empty": handle it in `ModifyPlan`/`ValidateConfig`, never send it to the API, and re-check at apply time anything that was unknown at plan.
-- Known-invalid configuration fails in `ModifyPlan`, not at apply.
+- Any attribute, including whole collections, can be unknown. Unknown is neither "changed" nor "empty": never send it to the API, and re-validate at apply time anything that was unknown at plan.
+- Known-invalid configuration fails in `ModifyPlan`/`ValidateConfig`, not at apply.
 
 **State consistency**
 - After apply, every known planned value equals the stored value. Normalize API echoes (timestamp formats, dropped defaults, casing).
+- For equivalent spellings (UUID case, PEM whitespace), keep the prior state value when the plan or API response is equivalent.
 - Computed values the API omits (e.g. generated passwords) come from prior state. Generated credentials are `Sensitive`; docs note import cannot recover them.
-- A failed follow-up call is never stored as success: return an error. On Update, `resp.State` starts as the prior state and Terraform saves it even on error, so write a new value only after that call succeeds. The next plan's Read refreshes API-backed attributes (`firewall_ranges`, `name`, and others) from the API; once the API has the planned value, the plan shows no diff and Update does not run again. Finish the follow-up in that apply. When it can remain incomplete after Read converges, document how it is completed.
-- In Create, `resp.State` stays null until it is set. Leaving it null after the API returns a resource ID drops the resource from state, and the next apply can create a duplicate; import it to adopt the existing one. Setting the ID and returning the error records the resource, and Terraform taints it, so the next apply deletes and recreates it. Workspace group Delete sends `Force: true` and removes the group even when it contains workspaces. Untaint the resource before that apply. Update then runs only for attributes that still differ after Read.
 - Attribute types match the API (integer seconds → `Int64`).
+- **Create:** once the API returns an ID, set it in `resp.State` before returning any later error. A null state drops the resource and the next apply creates a duplicate; a set ID makes Terraform taint it and recreate it.
+- **Update:** `resp.State` starts as prior state and is saved even on error, so write each new value only after its call succeeds. A failed follow-up call is never stored as success.
+
+**Mutating calls**
+- `util.NewHTTPClient` retries every method, including POST, on network errors, 429, and 5xx (except 501). A failed POST may have been applied, and a 409/"already exists" may be our own retried request; treat both as unknown outcomes per the spec.
+- Other 4xx (except 408/409/429) mean nothing was applied.
 
 **Read / drift / import**
-- Resources deleted or terminated outside Terraform are removed from state, including terminal states signalled by fields other than `state`.
+- Objects deleted or terminated outside Terraform are removed from state, including terminal states signalled by fields other than `state`.
+- If Read finds a foreign object in a shared/singleton slot that Delete would remove, drop it from state with a warning explaining the next apply and how to import.
 - Read tolerates 404 for the same grace period as the post-create wait.
 - Values that can change outside Terraform are refreshed on every read.
-- Import fills everything Read can; anything else is documented.
+- Import fills everything Read can; document the rest.
 
 **Waiting**
 - Terminal states stop with a remediation message; 401/403 stop immediately; 404 gets a time-based grace; other errors (5xx, network, non-JSON 200) retry.
 - "Stable" means consecutive readings in the same state.
 - Wait on every condition the operation changed; ignore settings that change on their own.
 - Polls are bounded by the timeout; timeout errors include the last observed state.
-- The wait decision table is unit-tested.
+- Read, Delete, conflict handling, and waits share the same state predicates ("ours is in place", "nothing is in place").
+
+**Tests**
+- Test behavior and edge cases, not coverage; unit-test the wait decision table.
+- The fake API can apply a request and then fail the response, to test unknown outcomes.
+- Use `terraform_data` (its `output` is unknown at plan on create) to test unknown-at-plan handling.
+- The SDK harness hides warnings; test them by calling the resource method directly with a `tfsdk.State` built from the schema.
 
 **Hygiene**
 - No local artifacts committed.
 - Regenerate docs with `TF_CLI_CONFIG_FILE=/dev/null make generate`; update `CHANGELOG.md` and `README.md`.
-- Tests cover behavior and edge cases, not coverage padding.
+- Do not rebase or force-push while a PR is under review (review replies cite commit hashes).
