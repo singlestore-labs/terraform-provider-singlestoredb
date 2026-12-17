@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"slices"
 	"sync"
@@ -966,4 +967,52 @@ func TestDelegatedEntityCreateAmbiguousPostWithFailedReconcileRecordsPartialStat
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 1, deleteCalls, "partial state must be recorded when POST fails ambiguously and GET cannot confirm absence")
+}
+
+func delegatedEntityIntegrationConfig(entity string) string {
+	return testutil.WithoutOutputs(examples.ClustersResource) + fmt.Sprintf(`
+data "singlestoredb_cluster_identity" "this" {
+  cluster_id = singlestoredb_cluster.this.id
+}
+
+resource "singlestoredb_delegated_entity" "this" {
+  cluster_id = singlestoredb_cluster.this.id
+  entity     = %q
+}
+`, entity)
+}
+
+func TestDelegatedEntityIntegration(t *testing.T) {
+	entityA := "arn:aws:iam::123456789012:role/tf-acc-delegated-entity-a"
+	entityB := "arn:aws:iam::123456789012:role/path/tf-acc-delegated-entity-b"
+
+	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
+		APIKey: os.Getenv(config.EnvTestAPIKey),
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: delegatedEntityIntegrationConfig(entityA),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("data.singlestoredb_cluster_identity.this", config.IDAttribute, "singlestoredb_cluster.this", config.IDAttribute),
+					resource.TestCheckResourceAttrSet("data.singlestoredb_cluster_identity.this", "identity"),
+					resource.TestCheckResourceAttrPair("singlestoredb_delegated_entity.this", "cluster_id", "singlestoredb_cluster.this", config.IDAttribute),
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "entity", entityA),
+					resource.TestCheckResourceAttrSet("singlestoredb_delegated_entity.this", "created_at"),
+				),
+			},
+			{
+				ResourceName:      "singlestoredb_delegated_entity.this",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				Config: delegatedEntityIntegrationConfig(entityB),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("singlestoredb_delegated_entity.this", "cluster_id", "singlestoredb_cluster.this", config.IDAttribute),
+					resource.TestCheckResourceAttr("singlestoredb_delegated_entity.this", "entity", entityB),
+					resource.TestCheckResourceAttrSet("singlestoredb_delegated_entity.this", "created_at"),
+				),
+			},
+		},
+	})
 }
