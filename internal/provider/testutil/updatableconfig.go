@@ -14,6 +14,7 @@ import (
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/invitations"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/mtlscabundles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/privateconnections"
+	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/regionsv2"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/roles"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/sql"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/teams"
@@ -148,6 +149,10 @@ func (uc UpdatableConfig) WithMTLSCABundleResource(name string) AttributeSetter 
 
 func (uc UpdatableConfig) WithClusterIdentityDataSource(name string) AttributeSetter {
 	return withAttribute(uc, config.DataSourceTypeName, []string{dataSourceTypeName(delegatedentities.DataSourceIdentityName), name})
+}
+
+func (uc UpdatableConfig) WithRegionCmekInfoDataSource(name string) AttributeSetter {
+	return withAttribute(uc, config.DataSourceTypeName, []string{dataSourceTypeName(regionsv2.DataSourceCmekInfoName), name})
 }
 
 func (uc UpdatableConfig) WithDelegatedEntityResource(name string) AttributeSetter {
