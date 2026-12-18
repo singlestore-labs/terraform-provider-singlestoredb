@@ -1,27 +1,22 @@
 # Changelog
 
-## Unreleased
+## v0.2.1 - 2026-12-21
 
 ### Added
 
-- `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region
-- `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID.
+- `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID (#160).
+- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN (#161).
+- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
+- `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it (#163).
+- `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region (#170).
+
+### Fixed
+
+- `singlestoredb_workspace_group`: wait for the workspace group to leave `PENDING` before sending `PATCH` on update, avoiding HTTP 500 errors when updating right after creation or during an update window (#162).
 
 ### Dependencies
 
-- Bump `github.com/singlestore-labs/singlestore-go/management` from 1.2.178-dev to 1.2.183-dev.
-
-## Unreleased
-
-### Added
-
-- `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it.
-- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN (#161).
-- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
-
-### Build
-
-- Update `singlestore-go/management` to v1.2.185-dev.
+- Bump `github.com/singlestore-labs/singlestore-go/management` from 1.2.178-dev to 1.2.187-dev (#165).
 
 ## v0.2.0 - 2026-11-19
 
