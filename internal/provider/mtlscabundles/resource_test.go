@@ -58,7 +58,7 @@ type fakeAPI struct {
 	unauthorizedGETs int
 	// unauthorizedAfterPost sets unauthorizedGETs on the next POST.
 	unauthorizedAfterPost int
-	// acceptThenFailPost makes the next POST land the bundle but answer 500,
+	// acceptThenFailPost makes the next POST land the bundle but answer 429,
 	// so the HTTP client retries it and gets 409.
 	acceptThenFailPost bool
 	// swapAfterGETs, when positive, installs swapTo after that many more GETs.
@@ -199,7 +199,8 @@ func (f *fakeAPI) post(w http.ResponseWriter, r *http.Request) {
 	if f.acceptThenFailPost {
 		f.acceptThenFailPost = false
 		f.bundle = &management.CABundle{State: management.CABundleStateUPLOADED, CaBundle: upload.CaBundle}
-		w.WriteHeader(http.StatusInternalServerError)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
 
 		return
 	}
@@ -314,7 +315,7 @@ func TestMTLSCABundleExistingBundle(t *testing.T) {
 }
 
 // TestMTLSCABundleRetriedPostConflict covers a POST that is accepted but
-// answers 500: the HTTP client retries it, and the retry gets 409 because the
+// answers 429: the HTTP client retries it, and the retry gets 409 because the
 // first attempt landed. GET returns the same bundle, so Create succeeds.
 func TestMTLSCABundleRetriedPostConflict(t *testing.T) {
 	f, url := startFake(t)
