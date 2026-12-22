@@ -26,6 +26,9 @@ const pollGrace = 30 * time.Second
 // Tests shorten it.
 var notFoundGrace = time.Minute
 
+// readTimeoutGraces is how many 404 graces a refresh may take in total.
+const readTimeoutGraces = 2
+
 type waitMode int
 
 const (
@@ -62,51 +65,56 @@ func (t *notFoundTracker) notFound() bool {
 	return now.Sub(t.since) >= t.grace
 }
 
-// found records a response other than 404.
-func (t *notFoundTracker) found() {
+// reset records an outcome other than 404, including a transport error.
+// The grace counts only an uninterrupted run of 404s.
+func (t *notFoundTracker) reset() {
 	t.since = time.Time{}
 }
 
+// readTimeout bounds a refresh. It is twice the grace so a run of 404s that
+// starts after a minute of server or network errors can still last the full grace.
+func readTimeout() time.Duration {
+	return readTimeoutGraces * notFoundGrace
+}
+
 // readConnection polls until the connection is returned or 404s last for the grace.
-// notFound is true when the polls ended on an uninterrupted run of 404s, which
-// means the connection is gone. A transport error, another status, or caller
-// cancellation after a 404 is reported as an error instead, so Read does not
-// drop a connection that may still exist.
-// Authentication failures stop immediately. Other errors are retried for the grace.
+// notFound is true only when 404s lasted the full grace without another outcome,
+// which means the connection is gone. Running out of time, a transport error, or
+// caller cancellation is reported as an error instead, so Read does not drop a
+// connection that may still exist.
+// Authentication failures stop immediately. Other errors are retried until readTimeout.
 func readConnection(ctx context.Context, c management.ClientWithResponsesInterface, id management.ConnectionID) (*management.ClusterPrivateConnection, bool, *util.SummaryWithDetailError) {
 	tracker := newNotFoundTracker()
 	var found *management.ClusterPrivateConnection
-	// notFoundStreak is true while every poll since the last other outcome got 404.
-	// A transport error or another status ends the streak.
-	notFoundStreak := false
+	gone := false
+	timeout := readTimeout()
 
-	pollCtx, cancel := context.WithTimeout(ctx, notFoundGrace+pollGrace)
+	pollCtx, cancel := context.WithTimeout(ctx, timeout+pollGrace)
 	defer cancel()
 
-	err := retry.RetryContext(ctx, notFoundGrace, func() *retry.RetryError {
+	err := retry.RetryContext(ctx, timeout, func() *retry.RetryError {
 		resp, err := c.GetV2PrivateConnectionsConnectionIDWithResponse(pollCtx, id, &management.GetV2PrivateConnectionsConnectionIDParams{})
 		if err != nil {
-			notFoundStreak = false
+			tracker.reset()
 
 			return pollTransportError(ctx, pollCtx, id, err, nil)
 		}
 
-		notFoundStreak = resp.StatusCode() == http.StatusNotFound
 		decision := classifyGet(id, resp.StatusCode(), resp.JSON200, responseContentType(resp.HTTPResponse), tracker, readExisting)
 		if decision.ready != nil {
 			found = decision.ready
 		}
+		gone = decision.gone
 
 		return decision.retry
 	})
-	// A canceled caller is an error even after 404s: the streak did not finish.
-	if err != nil && notFoundStreak && ctx.Err() == nil {
+	if err != nil && gone && ctx.Err() == nil {
 		return nil, true, nil
 	}
 	if err != nil {
 		return nil, false, &util.SummaryWithDetailError{
 			Summary: fmt.Sprintf("Failed to read private connection %s", id),
-			Detail:  waitErrorDetail(ctx, notFoundGrace, err, "Private connection could not be read"),
+			Detail:  waitErrorDetail(ctx, timeout, err, "Private connection could not be read"),
 		}
 	}
 
@@ -126,6 +134,8 @@ func wait(ctx context.Context, c management.ClientWithResponsesInterface, id man
 	if err := retry.RetryContext(ctx, timeout, func() *retry.RetryError {
 		resp, err := c.GetV2PrivateConnectionsConnectionIDWithResponse(pollCtx, id, &management.GetV2PrivateConnectionsConnectionIDParams{})
 		if err != nil {
+			tracker.reset()
+
 			return pollTransportError(ctx, pollCtx, id, err, lastCondition)
 		}
 
@@ -175,6 +185,8 @@ func wait(ctx context.Context, c management.ClientWithResponsesInterface, id man
 type pollDecision struct {
 	retry *retry.RetryError
 	ready *management.ClusterPrivateConnection
+	// gone is true when 404s lasted the full grace.
+	gone bool
 }
 
 // classifyGet decides what one GET means.
@@ -187,13 +199,13 @@ func classifyGet(id management.ConnectionID, code int, conn *management.ClusterP
 		}
 		err := fmt.Errorf("failed to get private connection %s: status code %s", id, http.StatusText(code))
 		if tracker.notFound() {
-			return pollDecision{retry: retry.NonRetryableError(fmt.Errorf("%w for %s; it may have been deleted outside Terraform", err, tracker.grace))}
+			return pollDecision{retry: retry.NonRetryableError(fmt.Errorf("%w for %s; it may have been deleted outside Terraform", err, tracker.grace)), gone: true}
 		}
 
 		return pollDecision{retry: retry.RetryableError(err)}
 	}
 
-	tracker.found()
+	tracker.reset()
 	if code != http.StatusOK {
 		return pollDecision{retry: statusError(id, code)}
 	}

@@ -85,7 +85,7 @@ func TestNotFoundGraceStops(t *testing.T) {
 	require.ErrorContains(t, second.retry.Err, "deleted outside Terraform")
 
 	// A successful response restarts the grace.
-	tracker.found()
+	tracker.reset()
 	now = now.Add(time.Second)
 	restarted := classifyGet(id, http.StatusNotFound, nil, "", tracker, readExisting)
 	require.True(t, restarted.retry.Retryable)
@@ -258,4 +258,104 @@ func TestReadReportsErrorWhenTransportErrorFollows404(t *testing.T) {
 	require.False(t, notFound)
 	require.NotNil(t, serr)
 	require.GreaterOrEqual(t, calls, 2)
+}
+
+func TestReadReportsErrorWhenDeadlineEndsOnShort404Run(t *testing.T) {
+	// Server errors for most of the read, then 404s that have not lasted the grace
+	// when the read deadline passes. The connection may still exist.
+	start := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if time.Since(start) < 3500*time.Millisecond {
+			w.WriteHeader(http.StatusBadGateway)
+
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	prev := notFoundGrace
+	notFoundGrace = 2 * time.Second
+	t.Cleanup(func() { notFoundGrace = prev })
+
+	_, notFound, serr := readConnection(t.Context(), client, uuid.MustParse("458d14e6-fcc4-4985-a2a6-f1f1f15cef2f"))
+	require.False(t, notFound)
+	require.NotNil(t, serr)
+}
+
+func TestReadReportsNotFoundAfterErrorsThenFullGraceOf404s(t *testing.T) {
+	// Errors for most of the grace, then 404s. Read reports the connection gone only
+	// after the 404s alone have lasted the grace; the deadline leaves room for that.
+	start := time.Now()
+	var first404 time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if time.Since(start) < 1500*time.Millisecond {
+			w.WriteHeader(http.StatusBadGateway)
+
+			return
+		}
+		if first404.IsZero() {
+			first404 = time.Now()
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	prev := notFoundGrace
+	notFoundGrace = 2 * time.Second
+	t.Cleanup(func() { notFoundGrace = prev })
+
+	_, notFound, serr := readConnection(t.Context(), client, uuid.MustParse("458d14e6-fcc4-4985-a2a6-f1f1f15cef2f"))
+	require.Nil(t, serr)
+	require.True(t, notFound)
+	require.GreaterOrEqual(t, time.Since(first404), notFoundGrace)
+}
+
+func TestWaitTransportErrorRestarts404Grace(t *testing.T) {
+	// 404, then network failures longer than the grace, then another 404. The two
+	// 404s are not one uninterrupted run, so the wait keeps polling and sees the connection.
+	active := management.ClusterPrivateConnectionStatusACTIVE
+	id := uuid.MustParse("458d14e6-fcc4-4985-a2a6-f1f1f15cef2f")
+	start := time.Now()
+	notFounds := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		elapsed := time.Since(start)
+		switch {
+		case notFounds == 0:
+			notFounds++
+			w.WriteHeader(http.StatusNotFound)
+		case elapsed < 1500*time.Millisecond:
+			hj, ok := w.(http.Hijacker)
+			require.True(t, ok)
+			conn, _, err := hj.Hijack()
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+		case notFounds == 1:
+			notFounds++
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, err := w.Write(mustConnectionJSON(t, management.ClusterPrivateConnection{PrivateConnectionID: id, Status: &active}))
+			require.NoError(t, err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := management.NewClientWithResponses(server.URL)
+	require.NoError(t, err)
+
+	prev := notFoundGrace
+	notFoundGrace = time.Second
+	t.Cleanup(func() { notFoundGrace = prev })
+
+	got, serr := wait(t.Context(), client, id, time.Minute, waitUntilActive)
+	require.Nil(t, serr)
+	require.Equal(t, id, got.PrivateConnectionID)
+	require.Equal(t, 2, notFounds)
 }
