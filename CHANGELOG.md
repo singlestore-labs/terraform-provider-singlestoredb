@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.1 - 2026-12-21
+## Unreleased
 
 ### Deprecated
 
@@ -8,11 +8,6 @@
 
 ### Added
 
-- `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID (#160).
-- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN (#161).
-- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
-- `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it (#163).
-- `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region (#170).
 - `singlestoredb_private_connection_v2` resource and the `singlestoredb_private_connection_v2` and `singlestoredb_private_connections_v2` data sources. A private connection targets a cluster through the v2 Management API. `cluster_id`, `type`, `service_name`, `kai_endpoint_id`, and the ports replace the connection. `allow_list` and `supported_cross_regions` can be updated.
 
 ### Changed
@@ -22,6 +17,19 @@
 ### Fixed
 
 - `singlestoredb_private_connection`: a `cluster_id` or `workspace_id` in uppercase no longer fails after create with an inconsistent result, and the two aliases are compared as UUIDs. A create whose response is lost or answered with a conflict reports that a connection may exist and how to import it. A connection whose wait fails after create is kept in state instead of being duplicated by the next apply, and a `DELETED` status without an error message no longer crashes the provider.
+
+## v0.2.1 - 2026-12-21
+
+### Added
+
+- `singlestoredb_mtls_ca_bundle` resource. It manages the CA bundle a cluster uses to verify client certificates for mutual TLS (mTLS) connections; clusters in a workspace group share one bundle. Plans reject bundles that are not PEM certificates, including bundles with a private key. Changes replace the bundle, and import is by cluster ID (#160).
+- `singlestoredb_cluster_identity` data source for reading a cluster's cloud workload identity ARN (#161).
+- `singlestoredb_delegated_entity` resource for managing individual delegated entities on a cluster's workspace group (#161).
+- `singlestoredb_cluster.cmek_id` sets the customer-managed encryption key (CMEK) that encrypts the cluster disk volumes and its data bucket. It can be set only on create. `singlestoredb_cluster` and `singlestoredb_clusters` data sources report it (#163).
+- `singlestoredb_region_cmek_info` data source for retrieving the SingleStore identities required to authorize a customer-managed encryption key (CMEK) in a cloud provider region (#170).
+
+### Fixed
+
 - `singlestoredb_workspace_group`: wait for the workspace group to leave `PENDING` before sending `PATCH` on update, avoiding HTTP 500 errors when updating right after creation or during an update window (#162).
 
 ### Dependencies
