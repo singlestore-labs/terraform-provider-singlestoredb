@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/config"
 )
 
@@ -201,4 +202,16 @@ func ParseClusterID(value string) (uuid.UUID, *SummaryWithDetailError) {
 	}
 
 	return id, nil
+}
+
+// SameUUID reports whether two known values parse to the same UUID, so equivalent
+// spellings (letter case) compare equal. A null, unknown, or malformed value is never the same.
+func SameUUID(left, right types.String) bool {
+	if left.IsNull() || left.IsUnknown() || right.IsNull() || right.IsUnknown() {
+		return false
+	}
+	l, lerr := uuid.Parse(left.ValueString())
+	r, rerr := uuid.Parse(right.ValueString())
+
+	return lerr == nil && rerr == nil && l == r
 }

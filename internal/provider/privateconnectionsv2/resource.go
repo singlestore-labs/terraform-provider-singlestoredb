@@ -62,7 +62,11 @@ func (r *privateConnectionResource) Schema(_ context.Context, _ resource.SchemaR
 				MarkdownDescription: "The ID of the cluster to connect with.",
 				Validators:          []validator.String{util.NewUUIDValidator()},
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
+					// The same UUID in another letter case is the same cluster. State written
+					// from the API (for example after import) is lowercase.
+					stringplanmodifier.RequiresReplaceIf(func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+						resp.RequiresReplace = !util.SameUUID(req.PlanValue, req.StateValue)
+					}, "Changing cluster_id to another cluster replaces the private connection.", "Changing `cluster_id` to another cluster replaces the private connection."),
 				},
 			},
 			"type": schema.StringAttribute{
@@ -295,7 +299,7 @@ func (r *privateConnectionResource) Update(ctx context.Context, req resource.Upd
 
 	body, changed := updateRequest(ctx, state, plan)
 	if !changed {
-		r.applyUnchanged(ctx, resp, state, id)
+		r.applyUnchanged(ctx, resp, state, plan, id)
 
 		return
 	}
@@ -419,7 +423,11 @@ func (r *privateConnectionResource) keepPriorState(ctx context.Context, resp *re
 
 // applyUnchanged handles an update with no argument change.
 // ModifyPlan plans an update for a PENDING connection so this apply waits for it.
-func (r *privateConnectionResource) applyUnchanged(ctx context.Context, resp *resource.UpdateResponse, state privateConnectionModel, id uuid.UUID) {
+// cluster_id may differ only in letter case; the configured spelling is stored.
+func (r *privateConnectionResource) applyUnchanged(ctx context.Context, resp *resource.UpdateResponse, state, plan privateConnectionModel, id uuid.UUID) {
+	if util.SameUUID(plan.ClusterID, state.ClusterID) {
+		state.ClusterID = plan.ClusterID
+	}
 	if isPending(state) {
 		r.waitActive(ctx, resp, state, id)
 

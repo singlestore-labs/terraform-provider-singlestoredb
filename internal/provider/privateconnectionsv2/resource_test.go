@@ -280,7 +280,7 @@ func TestPrivateConnectionV2ResourceKeepsConfiguredRegionsAndClusterID(t *testin
 
 	// The second region is unknown at plan time, and the cluster ID is uppercase.
 	// The API returns the regions sorted and the cluster ID in lowercase.
-	withRegions := func(regions string) string {
+	withClusterAndRegions := func(clusterID, regions string) string {
 		return `
 provider "singlestoredb" {
 }
@@ -290,11 +290,14 @@ resource "terraform_data" "region" {
 }
 
 resource "singlestoredb_private_connection_v2" "this" {
-  cluster_id              = "283D4B0D-B0D6-485A-BC2D-A763C523C68A"
+  cluster_id              = "` + clusterID + `"
   allow_list              = "651246146166"
   supported_cross_regions = ` + regions + `
 }
 `
+	}
+	withRegions := func(regions string) string {
+		return withClusterAndRegions("283D4B0D-B0D6-485A-BC2D-A763C523C68A", regions)
 	}
 
 	testutil.UnitTest(t, testutil.UnitTestConfig{
@@ -326,10 +329,17 @@ resource "singlestoredb_private_connection_v2" "this" {
 				Config:    withRegions(`[]`),
 				Check:     resource.TestCheckResourceAttr("singlestoredb_private_connection_v2.this", "status", "ACTIVE"),
 			},
+			{
+				// The same cluster ID in another letter case is stored as configured
+				// without replacing the connection: creates stays at 1 below.
+				Config: withClusterAndRegions("283d4b0d-b0d6-485a-bc2d-a763c523c68a", `[]`),
+				Check:  resource.TestCheckResourceAttr("singlestoredb_private_connection_v2.this", "cluster_id", "283d4b0d-b0d6-485a-bc2d-a763c523c68a"),
+			},
 		},
 	})
 
 	require.Equal(t, 1, mock.patches)
+	require.Equal(t, 1, mock.creates)
 }
 
 type regionsMock struct {
@@ -339,6 +349,7 @@ type regionsMock struct {
 	mu           sync.Mutex
 	regions      []string
 	pendingGets  int
+	creates      int
 	patches      int
 	deleted      bool
 }
@@ -372,6 +383,7 @@ func (m *regionsMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *regionsMock) create(w http.ResponseWriter, r *http.Request) {
+	m.creates++
 	var input management.PrivateConnectionCreateV2
 	require.NoError(m.t, json.NewDecoder(r.Body).Decode(&input))
 	require.Equal(m.t, m.clusterID, input.ClusterID)

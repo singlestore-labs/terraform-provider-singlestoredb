@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/singlestore-labs/singlestore-go/management"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/util"
 )
@@ -79,9 +80,9 @@ func ValidatePrivateConnectionModifyPlan(plan, state PrivateConnectionModel) *ut
 		{hasChanged(plan.KaiEndpointID, state.KaiEndpointID), "Changing the kai_endpoint_id configuration is currently not supported."},
 		{hasChanged(plan.SQLPort, state.SQLPort), "Changing the sql_port configuration is currently not supported."},
 		{hasChanged(plan.WebsocketsPort, state.WebsocketsPort), "Changing the web_socket_port configuration is currently not supported."},
-		{hasChanged(plan.WorkspaceGroupID, state.WorkspaceGroupID), "Changing the workspace_group_id configuration is not supported."},
-		{hasChanged(plan.WorkspaceID, state.WorkspaceID), "Changing the workspace_id configuration is not supported."},
-		{hasChanged(plan.ClusterID, state.ClusterID), "Changing the cluster_id configuration is not supported."},
+		{hasUUIDChanged(plan.WorkspaceGroupID, state.WorkspaceGroupID), "Changing the workspace_group_id configuration is not supported."},
+		{hasUUIDChanged(plan.WorkspaceID, state.WorkspaceID), "Changing the workspace_id configuration is not supported."},
+		{hasUUIDChanged(plan.ClusterID, state.ClusterID), "Changing the cluster_id configuration is not supported."},
 	}
 
 	for _, rule := range rules {
@@ -97,13 +98,14 @@ func ValidatePrivateConnectionModifyPlan(plan, state PrivateConnectionModel) *ut
 }
 
 // conflictingClusterIdentifiers rejects cluster_id and workspace_id when both are set
-// to different values. Create would target cluster_id and then write that ID into both
-// attributes, which Terraform rejects as inconsistent with the plan.
+// to different clusters. Create would target cluster_id and then write that ID into both
+// attributes, which Terraform rejects as inconsistent with the plan. The same UUID in
+// another letter case is the same cluster.
 func conflictingClusterIdentifiers(plan PrivateConnectionModel) *util.SummaryWithDetailError {
 	if !isDefined(plan.ClusterID) || !isDefined(plan.WorkspaceID) {
 		return nil
 	}
-	if plan.ClusterID.ValueString() == plan.WorkspaceID.ValueString() {
+	if util.SameUUID(plan.ClusterID, plan.WorkspaceID) {
 		return nil
 	}
 
@@ -123,4 +125,10 @@ func isUndefined(field attr.Value) bool {
 
 func hasChanged(plan, state attr.Value) bool {
 	return !plan.IsNull() && !plan.IsUnknown() && !plan.Equal(state)
+}
+
+// hasUUIDChanged ignores a change of letter case only: state written from the API
+// (for example after import) is lowercase while the configuration may not be.
+func hasUUIDChanged(plan, state types.String) bool {
+	return hasChanged(plan, state) && !util.SameUUID(plan, state)
 }

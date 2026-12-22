@@ -4,7 +4,6 @@ import (
 	"context"
 	"sort"
 
-	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/singlestore-labs/singlestore-go/management"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/util"
@@ -65,7 +64,7 @@ func toPrivateConnectionModel(ctx context.Context, conn management.ClusterPrivat
 // an empty list instead of an omitted one. Terraform requires a configured value
 // to come back unchanged.
 func fillOmitted(ctx context.Context, result *privateConnectionModel, prior privateConnectionModel) {
-	if result.ClusterID.IsNull() || sameUUID(result.ClusterID, prior.ClusterID) {
+	if result.ClusterID.IsNull() || util.SameUUID(result.ClusterID, prior.ClusterID) {
 		result.ClusterID = nullIfUnknownString(prior.ClusterID)
 	}
 	if sameRegionList(ctx, result.SupportedCrossRegions, prior.SupportedCrossRegions) {
@@ -147,16 +146,6 @@ func regionsList(ctx context.Context, values *[]string) types.List {
 	}
 
 	return list
-}
-
-func sameUUID(left, right types.String) bool {
-	if left.IsNull() || left.IsUnknown() || right.IsNull() || right.IsUnknown() {
-		return false
-	}
-	l, lerr := uuid.Parse(left.ValueString())
-	r, rerr := uuid.Parse(right.ValueString())
-
-	return lerr == nil && rerr == nil && l == r
 }
 
 // sameRegionList reports whether two known lists hold the same regions in any

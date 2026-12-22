@@ -322,6 +322,17 @@ func (r *privateConnectionResource) Update(ctx context.Context, req resource.Upd
 		return
 	}
 
+	// ModifyPlan rejects every other argument change, so without an allow_list change
+	// only the letter case of a cluster identifier can differ. Store the configured spelling;
+	// there is nothing to send, and OUTBOUND connections reject updates.
+	if plan.AllowList.Equal(state.AllowList) {
+		unchanged := state
+		preserveClusterAliases(&unchanged, plan)
+		resp.Diagnostics.Append(resp.State.Set(ctx, &unchanged)...)
+
+		return
+	}
+
 	verr := ValidatePrivateConnection(plan, true)
 	if verr != nil {
 		resp.Diagnostics.AddError(
@@ -329,10 +340,6 @@ func (r *privateConnectionResource) Update(ctx context.Context, req resource.Upd
 			verr.Detail,
 		)
 
-		return
-	}
-
-	if plan.AllowList.Equal(state.AllowList) {
 		return
 	}
 
@@ -464,16 +471,22 @@ func (r *privateConnectionResource) ConfigValidators(_ context.Context) []resour
 }
 
 // preserveClusterAliases keeps the cluster identifiers from the plan or prior state where
-// the v2 API does not return them; it never returns a workspace group ID. Values that are
-// still unknown become null because Terraform rejects unknown values after apply.
+// the v2 API does not return them; it never returns a workspace group ID. It also keeps
+// the prior spelling when the API returns the same UUID in lowercase, because Terraform
+// requires a configured value to come back unchanged. Values that are still unknown
+// become null because Terraform rejects unknown values after apply.
 func preserveClusterAliases(result *PrivateConnectionModel, prior PrivateConnectionModel) {
 	result.WorkspaceGroupID = knownOrNull(prior.WorkspaceGroupID)
-	if result.WorkspaceID.IsNull() || result.WorkspaceID.IsUnknown() {
-		result.WorkspaceID = knownOrNull(prior.WorkspaceID)
+	result.WorkspaceID = keepPriorUUIDSpelling(result.WorkspaceID, prior.WorkspaceID)
+	result.ClusterID = keepPriorUUIDSpelling(result.ClusterID, prior.ClusterID)
+}
+
+func keepPriorUUIDSpelling(got, prior types.String) types.String {
+	if got.IsNull() || got.IsUnknown() || util.SameUUID(got, prior) {
+		return knownOrNull(prior)
 	}
-	if result.ClusterID.IsNull() || result.ClusterID.IsUnknown() {
-		result.ClusterID = knownOrNull(prior.ClusterID)
-	}
+
+	return got
 }
 
 func knownOrNull(value types.String) types.String {

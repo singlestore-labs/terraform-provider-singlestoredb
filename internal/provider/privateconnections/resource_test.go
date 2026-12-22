@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -76,9 +77,9 @@ var (
 )
 
 func TestCRUDPrivateConnection(t *testing.T) {
-	workspaceGroupsGetHandler := createGetHandler(t, strings.Join([]string{"/v1/workspaceGroups", workspaceGroupID.String()}, "/"), http.MethodGet, workspaceGroup)
+	workspaceGroupsGetHandler := createGetHandler(t, strings.Join([]string{"/v1/workspaceGroups", workspaceGroupID.String()}, "/"), workspaceGroup)
 
-	workspacesGetHandler := createGetHandler(t, strings.Join([]string{"/v1/workspaces", workspaceID.String()}, "/"), http.MethodGet, workspace)
+	workspacesGetHandler := createGetHandler(t, strings.Join([]string{"/v1/workspaces", workspaceID.String()}, "/"), workspace)
 
 	workspaceGroupsPostHandler := func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/v1/workspaceGroups", r.URL.Path)
@@ -356,7 +357,7 @@ func TestChangingClusterIDAloneReportsChangingClusterIDNotSupported(t *testing.T
 	oldClusterID := uuid.MustParse("283d4b0d-b0d6-485a-bc2d-a763c523c68a")
 	newClusterID := uuid.MustParse("458d14e6-fcc4-4985-a2a6-f1f1f15cef2f")
 
-	privateConnectionsGetHandler := createGetHandler(t, strings.Join([]string{"/v2/privateConnections", privateConnectionID.String()}, "/"), http.MethodGet, management.ClusterPrivateConnection{
+	privateConnectionsGetHandler := createGetHandler(t, strings.Join([]string{"/v2/privateConnections", privateConnectionID.String()}, "/"), management.ClusterPrivateConnection{
 		AllowList:           util.Ptr(allowedList),
 		PrivateConnectionID: privateConnectionID,
 		Status:              util.Ptr(management.ClusterPrivateConnectionStatusACTIVE),
@@ -433,6 +434,92 @@ resource "singlestoredb_private_connection" "this" {
 	})
 }
 
+// TestClusterIdentifiersKeepConfiguredUUIDSpelling covers cluster_id and workspace_id
+// given in a letter case other than the lowercase the API returns: equal UUIDs are not
+// conflicting aliases, apply stores the configured spelling, and a case-only change
+// updates state without calling the API.
+func TestClusterIdentifiersKeepConfiguredUUIDSpelling(t *testing.T) {
+	clusterID := uuid.MustParse("283d4b0d-b0d6-485a-bc2d-a763c523c68a")
+	upper := strings.ToUpper(clusterID.String())
+	connectionPath := strings.Join([]string{"/v2/privateConnections", privateConnectionID.String()}, "/")
+
+	getHandler := createGetHandler(t, connectionPath, management.ClusterPrivateConnection{
+		AllowList:           util.Ptr(allowedList),
+		PrivateConnectionID: privateConnectionID,
+		Status:              util.Ptr(management.ClusterPrivateConnectionStatusACTIVE),
+		Type:                util.Ptr(management.ClusterPrivateConnectionTypeINBOUND),
+		ClusterID:           util.Ptr(clusterID),
+	})
+	var mu sync.Mutex
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if getHandler(w, r) {
+			return
+		}
+		switch {
+		case r.URL.Path == "/v2/privateConnections" && r.Method == http.MethodPost:
+			var input management.PrivateConnectionCreateV2
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&input))
+			require.Equal(t, clusterID, input.ClusterID)
+			mu.Lock()
+			posts++
+			mu.Unlock()
+		case strings.HasPrefix(r.URL.Path, "/v1/workspaces/") && r.Method == http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+
+			return
+		case r.URL.Path == connectionPath && r.Method == http.MethodDelete:
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+
+			return
+		}
+		w.Header().Add("Content-Type", "json")
+		_, err := w.Write(testutil.MustJSON(struct{ PrivateConnectionID uuid.UUID }{PrivateConnectionID: privateConnectionID}))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := func(cluster, workspace string) string {
+		return fmt.Sprintf(`
+provider "singlestoredb" {
+}
+
+resource "singlestoredb_private_connection" "this" {
+  type         = "INBOUND"
+  allow_list   = %[1]q
+  cluster_id   = %[2]q
+  workspace_id = %[3]q
+}
+`, allowedList, cluster, workspace)
+	}
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: cfg(upper, clusterID.String()),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("singlestoredb_private_connection.this", "cluster_id", upper),
+					resource.TestCheckResourceAttr("singlestoredb_private_connection.this", "workspace_id", clusterID.String()),
+				),
+			},
+			{
+				Config: cfg(clusterID.String(), upper),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("singlestoredb_private_connection.this", "cluster_id", clusterID.String()),
+					resource.TestCheckResourceAttr("singlestoredb_private_connection.this", "workspace_id", upper),
+				),
+			},
+		},
+	})
+
+	require.Equal(t, 1, posts)
+}
+
 // TestCreatePrivateConnectionWithoutClusterIdentifierFailsAtPlan guards against a config
 // that configures none of cluster_id, workspace_id, or workspace_group_id passing plan
 // and only failing later, mid-apply, inside resolveClusterID.
@@ -458,11 +545,11 @@ resource "singlestoredb_private_connection" "this" {
 	})
 }
 
-func createGetHandler(t *testing.T, expectedPath string, expectedMethod string, responseData interface{}) func(w http.ResponseWriter, r *http.Request) bool {
+func createGetHandler(t *testing.T, expectedPath string, responseData interface{}) func(w http.ResponseWriter, r *http.Request) bool {
 	t.Helper()
 
 	return func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != expectedPath || r.Method != expectedMethod {
+		if r.URL.Path != expectedPath || r.Method != http.MethodGet {
 			return false
 		}
 
