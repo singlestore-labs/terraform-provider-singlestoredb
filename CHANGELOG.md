@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- `singlestoredb_private_connection`: a `cluster_id` or `workspace_id` in uppercase no longer fails after create with an inconsistent result, and the two aliases are compared as UUIDs. A create whose response is lost or answered with a conflict reports that a connection may exist and how to import it. A connection whose wait fails after create is kept in state instead of being duplicated by the next apply, and a `DELETED` status without an error message no longer crashes the provider.
 - `singlestoredb_workspace_group`: wait for the workspace group to leave `PENDING` before sending `PATCH` on update, avoiding HTTP 500 errors when updating right after creation or during an update window (#162).
 
 ### Dependencies

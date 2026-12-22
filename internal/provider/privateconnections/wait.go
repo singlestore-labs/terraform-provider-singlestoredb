@@ -35,8 +35,9 @@ func WaitPrivateConnectionStatus(ctx context.Context, c management.ClientWithRes
 			var result struct {
 				Error *string `json:"error"`
 			}
+			// A DELETED body need not carry an error message.
 			perr := json.Unmarshal(privateConnection.Body, &result)
-			if perr != nil {
+			if perr != nil || result.Error == nil {
 				err = fmt.Errorf("private connection %s status is %s", id, string(*privateConnection.JSON200.Status))
 			} else {
 				err = fmt.Errorf("private connection %s status is %s, API error is '%s'", id, string(*privateConnection.JSON200.Status), *result.Error)

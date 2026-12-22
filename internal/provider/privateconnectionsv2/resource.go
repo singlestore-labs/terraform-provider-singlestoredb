@@ -181,16 +181,20 @@ func (r *privateConnectionResource) Create(ctx context.Context, req resource.Cre
 
 	created, err := r.PostV2PrivateConnectionsWithResponse(ctx, createRequest(ctx, plan, clusterID, connectionType))
 	if serr := util.StatusOK(created, err); serr != nil {
+		if util.MayHaveBeenApplied(created, err) {
+			serr = unknownCreateOutcome(serr, clusterID)
+		}
 		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
 	if created.JSON200 == nil {
-		resp.Diagnostics.AddError(
-			"Private connection create returned an unreadable response",
-			fmt.Sprintf("POST /v2/privateConnections returned status code OK without a JSON body (Content-Type %q). A private connection may have been created. Check the SingleStore Portal before applying again.",
+		serr := unknownCreateOutcome(&util.SummaryWithDetailError{
+			Summary: "Private connection create returned an unreadable response",
+			Detail: fmt.Sprintf("POST /v2/privateConnections returned status code OK without a JSON body (Content-Type %q).",
 				responseContentType(created.HTTPResponse)),
-		)
+		}, clusterID)
+		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
@@ -566,6 +570,19 @@ func configuredServiceNameError(ctx context.Context, config tfsdk.Config, plan p
 	}
 
 	return validateServiceNameConfig(configured, plan)
+}
+
+// unknownCreateOutcome explains a create that may have landed. The HTTP client retries a
+// POST after a network error, 429, or 5xx, and a retry of a request that landed can be
+// rejected as a conflict, so a connection may exist that Terraform does not track.
+func unknownCreateOutcome(serr *util.SummaryWithDetailError, clusterID uuid.UUID) *util.SummaryWithDetailError {
+	return &util.SummaryWithDetailError{
+		Summary: "Private connection may have been created",
+		Detail: fmt.Sprintf("%s\n\nA private connection for cluster %s may have been created before this error. "+
+			"Before applying again, check the cluster's private connections in the SingleStore Portal or with the singlestoredb_private_connections_v2 data source. "+
+			"Import a connection that was created with `terraform import singlestoredb_private_connection_v2.<name> <id>`, or delete it; "+
+			"otherwise the next apply may create a second connection.", serr.Detail, clusterID),
+	}
 }
 
 func parseUUID(value, what string) (uuid.UUID, *util.SummaryWithDetailError) {

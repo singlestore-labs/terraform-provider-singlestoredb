@@ -2,6 +2,7 @@ package privateconnections
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
@@ -240,16 +241,29 @@ func (r *privateConnectionResource) Create(ctx context.Context, req resource.Cre
 		ClusterID:      clusterID,
 	})
 
-	if serr := util.StatusOK(privateConnectionCreateResponse, err); serr != nil {
-		resp.Diagnostics.AddError(
-			serr.Summary,
-			serr.Detail,
-		)
+	if serr := createResponseError(privateConnectionCreateResponse, err, clusterID); serr != nil {
+		resp.Diagnostics.AddError(serr.Summary, serr.Detail)
 
 		return
 	}
 
 	id := privateConnectionCreateResponse.JSON200.PrivateConnectionID
+	// Record the connection before waiting. Terraform keeps a resource only when
+	// Create stores it, so a wait failure taints this connection instead of
+	// leaving it untracked for the next apply to duplicate.
+	created := plan
+	created.ID = util.UUIDStringValue(id)
+	clearUnknown(&created)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &created)...)
+	if resp.Diagnostics.HasError() {
+		resp.Diagnostics.AddError(
+			"Private connection created but not stored in state",
+			fmt.Sprintf("Private connection %s was created and is not tracked. Import it with terraform import, or delete it in the SingleStore Portal, before applying again.", id),
+		)
+
+		return
+	}
+
 	con, werr := WaitPrivateConnectionStatus(ctx, r.ClientWithResponsesInterface, id, waitConditionStatus(management.ClusterPrivateConnectionStatusACTIVE))
 	if werr != nil {
 		resp.Diagnostics.AddError(
@@ -487,6 +501,57 @@ func keepPriorUUIDSpelling(got, prior types.String) types.String {
 	}
 
 	return got
+}
+
+// createResponseError reports a create that failed or returned no ID. Only a failure
+// that may have landed gets the import guidance.
+func createResponseError(created *management.PostV2PrivateConnectionsResponse, err error, clusterID uuid.UUID) *util.SummaryWithDetailError {
+	if serr := util.StatusOK(created, err); serr != nil {
+		if util.MayHaveBeenApplied(created, err) {
+			return unknownCreateOutcome(serr, clusterID)
+		}
+
+		return serr
+	}
+	if created.JSON200 == nil {
+		return unknownCreateOutcome(&util.SummaryWithDetailError{
+			Summary: "Private connection create returned an unreadable response",
+			Detail:  "POST /v2/privateConnections returned status code OK without a JSON body.",
+		}, clusterID)
+	}
+
+	return nil
+}
+
+// unknownCreateOutcome explains a create that may have landed. The HTTP client retries a
+// POST after a network error, 429, or 5xx, and a retry of a request that landed can be
+// rejected as a conflict, so a connection may exist that Terraform does not track.
+func unknownCreateOutcome(serr *util.SummaryWithDetailError, clusterID uuid.UUID) *util.SummaryWithDetailError {
+	return &util.SummaryWithDetailError{
+		Summary: "Private connection may have been created",
+		Detail: fmt.Sprintf("%s\n\nA private connection for cluster %s may have been created before this error. "+
+			"Before applying again, check the cluster's private connections in the SingleStore Portal or with the singlestoredb_private_connections data source. "+
+			"Import a connection that was created with `terraform import singlestoredb_private_connection.<name> <id>`, or delete it; "+
+			"otherwise the next apply may create a second connection.", serr.Detail, clusterID),
+	}
+}
+
+// clearUnknown nulls values that are still unknown so the plan can be stored right
+// after create. The next refresh fills them from the API.
+func clearUnknown(model *PrivateConnectionModel) {
+	for _, value := range []*types.String{
+		&model.ActiveAt, &model.AllowList, &model.KaiEndpointID, &model.CreatedAt, &model.DeletedAt,
+		&model.Endpoint, &model.OutboundAllowList, &model.ServiceName, &model.Status, &model.Type,
+		&model.UpdatedAt, &model.WorkspaceGroupID, &model.WorkspaceID, &model.ClusterID,
+	} {
+		*value = knownOrNull(*value)
+	}
+	if model.SQLPort.IsUnknown() {
+		model.SQLPort = types.Float32Null()
+	}
+	if model.WebsocketsPort.IsUnknown() {
+		model.WebsocketsPort = types.Float32Null()
+	}
 }
 
 func knownOrNull(value types.String) types.String {

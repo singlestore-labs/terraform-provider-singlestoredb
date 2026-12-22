@@ -132,3 +132,25 @@ func MaybeBody(resp StatusCoder) string {
 
 	return string(result)
 }
+
+// MayHaveBeenApplied reports whether a failed mutating call may still have taken effect.
+// NewHTTPClient retries every method, including POST, after a network error, 429, or
+// 5xx (except 501), and returns an error once it gives up, so an earlier attempt may
+// have landed. A 408 or 409 may answer a retry of a request that landed. Any other
+// 4xx, and 501, mean the API applied nothing.
+func MayHaveBeenApplied(resp StatusCoder, err error) bool {
+	if err != nil {
+		return true
+	}
+
+	switch code := resp.StatusCode(); {
+	case code == http.StatusRequestTimeout, code == http.StatusConflict, code == http.StatusTooManyRequests:
+		return true
+	case code == http.StatusNotImplemented:
+		return false
+	case code >= http.StatusBadRequest && code < http.StatusInternalServerError:
+		return false
+	default:
+		return true
+	}
+}

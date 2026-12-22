@@ -247,6 +247,38 @@ resource "singlestoredb_private_connection_v2" "this" {
 	})
 }
 
+func TestPrivateConnectionV2CreateConflictAfterAppliedRequestReportsPossibleConnection(t *testing.T) {
+	// The fake API creates the connection and then answers 409, as a retried POST
+	// would after the first attempt landed. A 400 means nothing was created.
+	for code, want := range map[int]string{
+		http.StatusConflict:   "may have been created(.|\\n)*terraform import\\s+singlestoredb_private_connection_v2",
+		http.StatusBadRequest: "status code Bad Request",
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			posts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, http.MethodPost, r.Method)
+				posts++
+				w.WriteHeader(code)
+			}))
+			t.Cleanup(server.Close)
+
+			testutil.UnitTest(t, testutil.UnitTestConfig{
+				APIServiceURL: server.URL,
+				APIKey:        testutil.UnusedAPIKey,
+			}, resource.TestCase{
+				Steps: []resource.TestStep{
+					{
+						Config:      privateConnectionV2Config,
+						ExpectError: regexp.MustCompile(want),
+					},
+				},
+			})
+			require.Equal(t, 1, posts)
+		})
+	}
+}
+
 func TestPrivateConnectionV2ResourceIntegration(t *testing.T) {
 	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
 		APIKey: os.Getenv(config.EnvTestAPIKey),
