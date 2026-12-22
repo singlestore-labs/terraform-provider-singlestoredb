@@ -1,13 +1,3 @@
-# Active maintainers: @pmishchenko-ua @noprysk-ua @filipelsilva @tiagoacastro
+# Active maintainers: @pmishchenko-ua @filipelsilva @tiagoacastro
 
-# Default owners — fall-through for anything not matched below.
-*                                               @pmishchenko-ua @noprysk-ua
-
-/internal/provider/flow/                        @filipelsilva
-/examples/resources/singlestoredb_flow/         @filipelsilva
-/examples/data-sources/singlestoredb_flow/      @filipelsilva
-/examples/data-sources/singlestoredb_flows/     @filipelsilva
-
-/internal/provider/projects/                    @tiagoacastro
-/examples/resources/singlestoredb_project/      @tiagoacastro
-/examples/data-sources/singlestoredb_projects/  @tiagoacastro
+*   @singlestore-labs/connectors @filipelsilva @tiagoacastro
