@@ -59,9 +59,10 @@ export PATH="$HOME/go/bin:$PATH"
 3. **Follow an existing resource.** `internal/provider/workspacegroups/resource.go` (~800 lines) is the reference for structure and size; split anything larger. Comments say why, not what. Add extra lookups, grace windows, or private state only for a spec-named scenario with a test.
 4. **Keep PRs focused.** Shared refactors go in their own PR first. CI, coverage, and workflow changes never go in a feature PR.
 5. **Review against the checklist, then get an independent review of spec + code before opening the PR.**
+   - Walk the checklist line by line against the diff, not from memory. For each line, name the code site and the test that satisfy it, or say why it does not apply. Every error branch after a mutating call and every place a value is compared or validated counts as a site.
    - Always fix untracked remote objects, deletion of foreign objects, and wrong state. Recoverable cases with a clear error may be documented instead; record declines in the spec.
    - On a second finding in the same area, stop patching: rewrite its `state × response → action` decision table, re-check prior findings against it, then update the code.
-   - Search for the same bug pattern elsewhere and fix every site together.
+   - Search for the same bug pattern elsewhere and fix every site together, including existing resources the PR touches (a new attribute on an old resource needs the same handling it has in the new one).
    - Keep a named regression test for every fixed finding.
 6. **Commit in reviewable steps** (schema → create/read/delete → update → wait → docs) with subjects that say what changed.
 
@@ -69,11 +70,12 @@ export PATH="$HOME/go/bin:$PATH"
 
 **Plan time**
 - Any attribute, including whole collections, can be unknown. Unknown is neither "changed" nor "empty": never send it to the API, and re-validate at apply time anything that was unknown at plan.
-- Known-invalid configuration fails in `ModifyPlan`/`ValidateConfig`, not at apply.
+- Known-invalid configuration fails in `ModifyPlan`/`ValidateConfig`, not at apply. Check each rule on its own inputs: an unknown attribute skips only the rules that read it, never all validation. (An unknown `cluster_id` must not hide a missing required argument.)
 
 **State consistency**
 - After apply, every known planned value equals the stored value. Normalize API echoes (timestamp formats, dropped defaults, casing).
-- For equivalent spellings (UUID case, PEM whitespace), keep the prior state value when the plan or API response is equivalent.
+- For equivalent spellings (UUID case, PEM whitespace), keep the configured or prior state value when the plan or API response is equivalent. This applies to every attribute that takes such a value, including aliases and attributes added to an existing resource.
+- Compare equivalent spellings by parsed value everywhere: validators, alias/conflict checks, wait conditions, and drift detection. Raw string equality on UUIDs is a bug.
 - Computed values the API omits (e.g. generated passwords) come from prior state. Generated credentials are `Sensitive`; docs note import cannot recover them.
 - Attribute types match the API (integer seconds → `Int64`).
 - **Create:** once the API returns an ID, set it in `resp.State` before returning any later error. A null state drops the resource and the next apply creates a duplicate; a set ID makes Terraform taint it and recreate it.
@@ -82,6 +84,7 @@ export PATH="$HOME/go/bin:$PATH"
 **Mutating calls**
 - `util.NewHTTPClient` retries every method, including POST, on network errors, 429, and 5xx (except 501). A failed POST may have been applied, and a 409/"already exists" may be our own retried request; treat both as unknown outcomes per the spec.
 - Other 4xx (except 408/409/429) mean nothing was applied.
+- Every failure branch after a mutating call (error status, transport error, 409, 200 with an unreadable body) either reconciles safely or tells the user what may exist and what to check (Portal, import, delete) before applying again. A bare "request failed" after a POST is not enough. Each branch has a test where the fake API applies the request and then fails the response.
 
 **Read / drift / import**
 - Objects deleted or terminated outside Terraform are removed from state, including terminal states signalled by fields other than `state`.
@@ -92,6 +95,8 @@ export PATH="$HOME/go/bin:$PATH"
 
 **Waiting**
 - Terminal states stop with a remediation message; 401/403 stop immediately; 404 gets a time-based grace; other errors (5xx, network, non-JSON 200) retry.
+- The 404 grace is an uninterrupted run of 404s lasting the full grace. Any other outcome, including transport errors, resets it.
+- Running out of time is never "not found". If the deadline passes before a full 404 grace has elapsed, return an error, not a removal. A read deadline must leave room for one full grace after other errors.
 - "Stable" means consecutive readings in the same state.
 - Wait on every condition the operation changed; ignore settings that change on their own.
 - Polls are bounded by the timeout; timeout errors include the last observed state.
