@@ -111,3 +111,42 @@ func inboundPlan() privateConnectionModel {
 		SupportedCrossRegions: types.ListNull(types.StringType),
 	}
 }
+
+func TestValidateUnrelatedUnknownDoesNotHideKnownErrors(t *testing.T) {
+	t.Parallel()
+
+	// cluster_id, ports, and regions are not read by the type rules, so a known
+	// INBOUND without allow_list or kai_endpoint_id fails at plan even when they are unknown.
+	for name, mutate := range map[string]func(*privateConnectionModel){
+		"cluster_id":              func(p *privateConnectionModel) { p.ClusterID = types.StringUnknown() },
+		"sql_port":                func(p *privateConnectionModel) { p.SQLPort = types.Float32Unknown() },
+		"websockets_port":         func(p *privateConnectionModel) { p.WebsocketsPort = types.Float32Unknown() },
+		"supported_cross_regions": func(p *privateConnectionModel) { p.SupportedCrossRegions = types.ListUnknown(types.StringType) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			plan := inboundPlan()
+			plan.AllowList = types.StringNull()
+			mutate(&plan)
+			err := validateConfiguration(plan, false)
+			require.NotNil(t, err)
+			require.Contains(t, err.Detail, "allow_list configuration is required")
+
+			plan = inboundPlan()
+			mutate(&plan)
+			require.Nil(t, validateConfiguration(plan, false))
+			err = validateConfiguration(plan, true)
+			require.NotNil(t, err)
+			require.Contains(t, err.Summary, "still unknown")
+		})
+	}
+
+	plan := inboundPlan()
+	plan.Type = types.StringValue("OUTBOUND")
+	plan.ClusterID = types.StringUnknown()
+	plan.ServiceName = types.StringValue("com.amazonaws.vpce.svc")
+	err := validateConfiguration(plan, false)
+	require.NotNil(t, err)
+	require.Contains(t, err.Detail, "not allowed for OUTBOUND")
+}

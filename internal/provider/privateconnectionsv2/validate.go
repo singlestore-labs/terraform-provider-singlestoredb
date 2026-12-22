@@ -14,14 +14,15 @@ const validationSummary = "Failed to validate private connection configuration"
 const stillUnknownDetail = "Run terraform plan again so every argument is known before apply."
 
 // validateConfiguration checks type-specific arguments.
-// Unknown values are skipped: unknown is neither set nor empty. atApply reports
-// those values because apply is the last time they can be checked before the API call.
+// An unknown value skips only the rules that read it: unknown is neither set nor
+// empty, and an unrelated unknown such as cluster_id must not hide a known mistake.
+// atApply reports any unknown value because apply is the last time it can be
+// checked before the API call.
 func validateConfiguration(plan privateConnectionModel, atApply bool) *util.SummaryWithDetailError {
-	if configurationIsUnknown(plan) {
-		if atApply {
-			return unknownConfiguration()
-		}
-
+	if atApply && configurationIsUnknown(plan) {
+		return unknownConfiguration()
+	}
+	if plan.Type.IsUnknown() {
 		return nil
 	}
 

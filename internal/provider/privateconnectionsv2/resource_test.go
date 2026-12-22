@@ -212,6 +212,41 @@ resource "singlestoredb_private_connection_v2" "this" {
 	})
 }
 
+func TestPrivateConnectionV2RejectsInboundWithoutAllowListWhenClusterIDIsUnknown(t *testing.T) {
+	// terraform_data output is unknown at plan on create. The missing allow_list is
+	// known, so the plan fails before anything is created.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("API called for an invalid plan: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+
+	testutil.UnitTest(t, testutil.UnitTestConfig{
+		APIServiceURL: server.URL,
+		APIKey:        testutil.UnusedAPIKey,
+	}, resource.TestCase{
+		Steps: []resource.TestStep{
+			{
+				Config: `
+provider "singlestoredb" {
+}
+
+resource "terraform_data" "cluster" {
+  input = "283d4b0d-b0d6-485a-bc2d-a763c523c68a"
+}
+
+resource "singlestoredb_private_connection_v2" "this" {
+  cluster_id = terraform_data.cluster.output
+  type       = "INBOUND"
+}
+`,
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile("allow_list configuration is required"),
+			},
+		},
+	})
+}
+
 func TestPrivateConnectionV2ResourceIntegration(t *testing.T) {
 	testutil.IntegrationTest(t, testutil.IntegrationTestConfig{
 		APIKey: os.Getenv(config.EnvTestAPIKey),
