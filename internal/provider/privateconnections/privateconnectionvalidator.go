@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/singlestore-labs/singlestore-go/management"
 	"github.com/singlestore-labs/terraform-provider-singlestoredb/internal/provider/util"
 )
@@ -16,6 +17,10 @@ type validationRule struct {
 }
 
 func ValidatePrivateConnection(plan PrivateConnectionModel, isUpdate bool) *util.SummaryWithDetailError {
+	if err := conflictingClusterIdentifiers(plan); err != nil {
+		return err
+	}
+
 	privateConnectionType, err := util.PrivateConnectionTypeString(plan.Type)
 	if err != nil {
 		return &util.SummaryWithDetailError{
@@ -27,14 +32,14 @@ func ValidatePrivateConnection(plan PrivateConnectionModel, isUpdate bool) *util
 	var rules []validationRule
 
 	switch privateConnectionType {
-	case management.PrivateConnectionCreateTypeINBOUND:
+	case management.PrivateConnectionCreateV2TypeINBOUND:
 		rules = getInboundValidationRules(plan, isUpdate)
-	case management.PrivateConnectionCreateTypeOUTBOUND:
+	case management.PrivateConnectionCreateV2TypeOUTBOUND:
 		rules = getOutboundValidationRules(plan, isUpdate)
 	default:
 		return &util.SummaryWithDetailError{
 			Summary: "Unknown private connection type.",
-			Detail:  fmt.Sprintf("Invalid private connection type %s while it should be %s or %s", privateConnectionType, management.PrivateConnectionCreateTypeINBOUND, management.PrivateConnectionCreateTypeOUTBOUND),
+			Detail:  fmt.Sprintf("Invalid private connection type %s while it should be %s or %s", privateConnectionType, management.PrivateConnectionCreateV2TypeINBOUND, management.PrivateConnectionCreateV2TypeOUTBOUND),
 		}
 	}
 
@@ -54,7 +59,7 @@ func getInboundValidationRules(plan PrivateConnectionModel, isUpdate bool) []val
 	return []validationRule{
 		{isUpdate && isUndefined(plan.AllowList), allowListRequiredMsg},
 		{isDefined(plan.ServiceName), "service_name configuration is not allowed for INBOUND private connections."},
-		{isDefined(plan.KaiEndpointID) && isUndefined(plan.WorkspaceID), "workspace_id configuration is required for SingleStore Kai INBOUND private connections."},
+		{isDefined(plan.KaiEndpointID) && isUndefined(plan.WorkspaceID) && isUndefined(plan.ClusterID), "cluster_id (or workspace_id) configuration is required for SingleStore Kai INBOUND private connections."},
 		{isDefined(plan.KaiEndpointID) && isDefined(plan.AllowList), "allow_list configuration is not allowed for SingleStore Kai INBOUND private connections."},
 		{isUndefined(plan.KaiEndpointID) && isUndefined(plan.AllowList), allowListRequiredMsg},
 	}
@@ -75,8 +80,9 @@ func ValidatePrivateConnectionModifyPlan(plan, state PrivateConnectionModel) *ut
 		{hasChanged(plan.KaiEndpointID, state.KaiEndpointID), "Changing the kai_endpoint_id configuration is currently not supported."},
 		{hasChanged(plan.SQLPort, state.SQLPort), "Changing the sql_port configuration is currently not supported."},
 		{hasChanged(plan.WebsocketsPort, state.WebsocketsPort), "Changing the web_socket_port configuration is currently not supported."},
-		{hasChanged(plan.WorkspaceGroupID, state.WorkspaceGroupID), "Changing the workspace_group_id configuration is not supported."},
-		{hasChanged(plan.WorkspaceID, state.WorkspaceID), "Changing the workspace_id configuration is not supported."},
+		{hasUUIDChanged(plan.WorkspaceGroupID, state.WorkspaceGroupID), "Changing the workspace_group_id configuration is not supported."},
+		{hasUUIDChanged(plan.WorkspaceID, state.WorkspaceID), "Changing the workspace_id configuration is not supported."},
+		{hasUUIDChanged(plan.ClusterID, state.ClusterID), "Changing the cluster_id configuration is not supported."},
 	}
 
 	for _, rule := range rules {
@@ -91,6 +97,24 @@ func ValidatePrivateConnectionModifyPlan(plan, state PrivateConnectionModel) *ut
 	return nil
 }
 
+// conflictingClusterIdentifiers rejects cluster_id and workspace_id when both are set
+// to different clusters. Create would target cluster_id and then write that ID into both
+// attributes, which Terraform rejects as inconsistent with the plan. The same UUID in
+// another letter case is the same cluster.
+func conflictingClusterIdentifiers(plan PrivateConnectionModel) *util.SummaryWithDetailError {
+	if !isDefined(plan.ClusterID) || !isDefined(plan.WorkspaceID) {
+		return nil
+	}
+	if util.SameUUID(plan.ClusterID, plan.WorkspaceID) {
+		return nil
+	}
+
+	return &util.SummaryWithDetailError{
+		Summary: "Conflicting cluster identifiers",
+		Detail:  "cluster_id and workspace_id are aliases for the same cluster and must be equal when both are set.",
+	}
+}
+
 func isDefined(field attr.Value) bool {
 	return !field.IsNull() && !field.IsUnknown()
 }
@@ -101,4 +125,10 @@ func isUndefined(field attr.Value) bool {
 
 func hasChanged(plan, state attr.Value) bool {
 	return !plan.IsNull() && !plan.IsUnknown() && !plan.Equal(state)
+}
+
+// hasUUIDChanged ignores a change of letter case only: state written from the API
+// (for example after import) is lowercase while the configuration may not be.
+func hasUUIDChanged(plan, state types.String) bool {
+	return hasChanged(plan, state) && !util.SameUUID(plan, state)
 }

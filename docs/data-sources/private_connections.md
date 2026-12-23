@@ -3,12 +3,12 @@
 page_title: "singlestoredb_private_connections Data Source - terraform-provider-singlestoredb"
 subcategory: ""
 description: |-
-  This data source provides a list of privateConnections that the user has access to.
+  Deprecated. Use the singlestoredb_private_connections_v2 data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027. This data source provides a list of privateConnections that the user has access to.
 ---
 
 # singlestoredb_private_connections (Data Source)
 
-This data source provides a list of privateConnections that the user has access to.
+Deprecated. Use the `singlestoredb_private_connections_v2` data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027. This data source provides a list of privateConnections that the user has access to.
 
 ## Example Usage
 
@@ -19,6 +19,7 @@ provider "singlestoredb" {
   // You can generate this key from the SingleStore Portal at https://portal.singlestore.com/organizations/org-id/api-keys.
 }
 
+# Deprecated. Use singlestoredb_private_connections_v2 instead. Removed in v1.0.0, the first release on or after April 30, 2027.
 data "singlestoredb_private_connections" "all" {
   workspace_group_id = "319a4b58-0f84-4933-bc19-3b5d11297a1a"
 }
@@ -51,6 +52,7 @@ Read-Only:
 
 - `active_at` (String) The timestamp of when the private connection became active.
 - `allow_list` (String) The private connection allow list. This is the account ID for AWS,  subscription ID for Azure, and the project name GCP.
+- `cluster_id` (String) The ID of the cluster connected with this private connection.
 - `created_at` (String) The timestamp of when the private connection was created.
 - `deleted_at` (String) The timestamp of when the private connection was deleted.
 - `endpoint` (String) The service endpoint.
@@ -62,5 +64,5 @@ Read-Only:
 - `type` (String) The private connection type.
 - `updated_at` (String) The timestamp of when the private connection was updated.
 - `web_socket_port` (Number) The websockets port.
-- `workspace_group_id` (String) The ID of the workspace group containing the private connection.
-- `workspace_id` (String) The ID of the workspace to connect with.
+- `workspace_group_id` (String) Deprecated temporary alias. The workspace group ID for a workspace-backed connection, looked up from the cluster. Empty when the cluster is not a workspace. Removed with the workspace resources in v0.3.0, the first release on or after April 30, 2027.
+- `workspace_id` (String) Deprecated temporary alias for cluster_id. Removed with the workspace resources in v0.3.0, the first release on or after April 30, 2027.

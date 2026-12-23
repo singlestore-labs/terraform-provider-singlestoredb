@@ -115,3 +115,29 @@ func TestMaybeBody(t *testing.T) {
 		Body: []byte(body),
 	}))
 }
+
+type statusCode int
+
+func (c statusCode) StatusCode() int { return int(c) }
+
+func TestMayHaveBeenApplied(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, util.MayHaveBeenApplied(nil, errors.New("giving up after 5 attempts")))
+	for code, want := range map[int]bool{
+		http.StatusRequestTimeout:      true,
+		http.StatusConflict:            true,
+		http.StatusTooManyRequests:     true,
+		http.StatusInternalServerError: true,
+		http.StatusBadGateway:          true,
+		http.StatusCreated:             true,
+		http.StatusBadRequest:          false,
+		http.StatusUnauthorized:        false,
+		http.StatusForbidden:           false,
+		http.StatusNotFound:            false,
+		http.StatusUnprocessableEntity: false,
+		http.StatusNotImplemented:      false,
+	} {
+		require.Equal(t, want, util.MayHaveBeenApplied(statusCode(code), nil), http.StatusText(code))
+	}
+}

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Deprecated
+
+- `singlestoredb_private_connection` and its data sources are deprecated and are removed in v1.0.0, the first release on or after April 30, 2027. Use `singlestoredb_private_connection_v2` and `singlestoredb_private_connections_v2`, which call the v2 private connections API.
+
+### Added
+
+- `singlestoredb_private_connection_v2` resource and the `singlestoredb_private_connection_v2` and `singlestoredb_private_connections_v2` data sources. A private connection targets a cluster through the v2 Management API. `cluster_id`, `type`, `service_name`, `kai_endpoint_id`, and the ports replace the connection. `allow_list` and `supported_cross_regions` can be updated.
+
+### Changed
+
+- `singlestoredb_private_connection` targets a cluster. When only the deprecated `workspace_group_id` is set, the group must contain exactly one active workspace, which is used as the cluster; otherwise create fails and asks for `cluster_id`. Previously, a `workspace_group_id`-only configuration created a workspace group level connection.
+
+### Fixed
+
+- `singlestoredb_private_connection`: a `cluster_id` or `workspace_id` in uppercase no longer fails after create with an inconsistent result, and the two aliases are compared as UUIDs. A create whose response is lost or answered with a conflict reports that a connection may exist and how to import it. A connection whose wait fails after create is kept in state instead of being duplicated by the next apply, and a `DELETED` status without an error message no longer crashes the provider.
+
 ## v0.2.1 - 2026-12-21
 
 ### Added

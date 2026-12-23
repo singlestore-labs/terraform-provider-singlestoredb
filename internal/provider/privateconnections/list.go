@@ -44,7 +44,8 @@ func (d *privateConnectionsDataSourceList) Metadata(_ context.Context, req datas
 // Schema defines the schema for the data source.
 func (d *privateConnectionsDataSourceList) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "This data source provides a list of privateConnections that the user has access to.",
+		DeprecationMessage:  config.PrivateConnectionsDataSourceDeprecationMessage,
+		MarkdownDescription: "Deprecated. Use the `singlestoredb_private_connections_v2` data source instead. This data source calls the v1 private connections API and is removed in v1.0.0, the first release on or after April 30, 2027. This data source provides a list of privateConnections that the user has access to.",
 		Attributes: map[string]schema.Attribute{
 			config.IDAttribute: schema.StringAttribute{
 				Computed: true,
@@ -92,12 +93,7 @@ func (d *privateConnectionsDataSourceList) Read(ctx context.Context, req datasou
 
 		return
 	}
-	resultPrivateConnections, merr := util.MapWithError(util.Deref(privateConnections.JSON200), toPrivateConnectionModel)
-	if merr != nil {
-		resp.Diagnostics.AddError(merr.Summary, merr.Detail)
-
-		return
-	}
+	resultPrivateConnections := util.Map(util.Deref(privateConnections.JSON200), toWorkspaceGroupPrivateConnectionModel)
 
 	result := privateConnectionsListDataSourceModel{
 		ID:                 types.StringValue(config.TestIDValue),
@@ -107,6 +103,30 @@ func (d *privateConnectionsDataSourceList) Read(ctx context.Context, req datasou
 
 	diags = resp.State.Set(ctx, &result)
 	resp.Diagnostics.Append(diags...)
+}
+
+func toWorkspaceGroupPrivateConnectionModel(privateConnection management.PrivateConnection) PrivateConnectionModel {
+	model := toPrivateConnectionModel(management.ClusterPrivateConnection{
+		ActiveAt:              privateConnection.ActiveAt,
+		AllowList:             privateConnection.AllowList,
+		AllowedPrivateLinkIDs: privateConnection.AllowedPrivateLinkIDs,
+		ClusterID:             privateConnection.WorkspaceID,
+		CreatedAt:             privateConnection.CreatedAt,
+		DeletedAt:             privateConnection.DeletedAt,
+		Endpoint:              privateConnection.Endpoint,
+		OutboundAllowList:     privateConnection.OutboundAllowList,
+		PrivateConnectionID:   privateConnection.PrivateConnectionID,
+		ServiceName:           privateConnection.ServiceName,
+		SqlPort:               privateConnection.SqlPort,
+		Status:                (*management.ClusterPrivateConnectionStatus)(privateConnection.Status),
+		Type:                  (*management.ClusterPrivateConnectionType)(privateConnection.Type),
+		UpdatedAt:             privateConnection.UpdatedAt,
+		WebsocketsPort:        privateConnection.WebsocketsPort,
+	})
+
+	model.WorkspaceGroupID = util.UUIDStringValue(privateConnection.WorkspaceGroupID)
+
+	return model
 }
 
 // Configure adds the provider configured client to the data source.
